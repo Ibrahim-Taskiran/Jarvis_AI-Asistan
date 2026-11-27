@@ -240,7 +240,6 @@ Jarvis_AI-Asistan/
 │   └── manual/          # Donanım kontrolleri: mikrofon, Whisper, Ollama, kamera (elle çalıştırılır)
 ├── scripts/             # Kısayol ve Görev Zamanlayıcı kurulumu
 ├── assets/              # Simge
-├── docs/                # Teknik dokümantasyon (PDF)
 └── start_jarvis.bat     # JARVIS'i konsol penceresi açmadan başlatır
 ```
 

@@ -240,7 +240,6 @@ Jarvis_AI-Asistan/
 │   └── manual/          # Hardware checks: mic, Whisper, Ollama, camera (run by hand)
 ├── scripts/             # Shortcut and Task Scheduler setup
 ├── assets/              # Icon
-├── docs/                # Technical documentation (PDF, Turkish)
 └── start_jarvis.bat     # Starts JARVIS without a console window
 ```
 
