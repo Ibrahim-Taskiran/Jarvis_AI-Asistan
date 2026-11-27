@@ -5,7 +5,7 @@
 <h1 align="center">JARVIS — Yerel Yapay Zekâ Masaüstü Asistanı</h1>
 
 <p align="center">
-  <a href="README.md">English</a> · <b>Türkçe</b>
+  🇬🇧 <a href="README.md">English</a> · 🇹🇷 <b>Türkçe</b>
 </p>
 
 <p align="center">
@@ -49,31 +49,70 @@ graph LR
 
 ## Gereksinimler
 
-- Windows 10/11
-- Python 3.10 – 3.13
-- [Ollama](https://ollama.com/download) (ya da ücretsiz API anahtarı, bkz. [Yapay zekâ sağlayıcısı](#yapay-zekâ-sağlayıcısı))
-- Mikrofon (kamera isteğe bağlı)
-- NVIDIA ekran kartı isteğe bağlı. Varsa Whisper otomatik olarak CUDA kullanır, yoksa CPU.
+| Gerekli | Not |
+| :--- | :--- |
+| Windows 10 / 11 | 64 bit |
+| [Python 3.10 – 3.13](https://www.python.org/downloads/) | Kurulumda **"Add python.exe to PATH"** kutusunu işaretle |
+| [Git](https://git-scm.com/download/win) | İsteğe bağlı; yerine ZIP indirebilirsin |
+| [Ollama](https://ollama.com/download) | Dil modellerini bilgisayarında çalıştırır |
+| Mikrofon | Kamera isteğe bağlı (jest kontrolü) |
+| ~8 GB boş disk, 8 GB+ RAM | Modeller: ~2 GB (Llama 3.2 3B) + ~4 GB (Mistral 7B) + ~1,5 GB (Whisper) |
+| NVIDIA ekran kartı | İsteğe bağlı. Varsa Whisper CUDA kullanır, yoksa CPU |
 
 ## Kurulum
 
+Tüm komutları **PowerShell**'de çalıştır (Başlat menüsü → "PowerShell"). Sohbet araçlarında görebileceğin `!` önekini yazma.
+
+**1. Ollama'yı kur ve modelleri indir**
+
+Ollama'yı [ollama.com/download](https://ollama.com/download) adresinden kur. Kendiliğinden başlar ve sistem tepsisinde lama simgesi görünür. Sonra:
+
 ```powershell
-# 1. Modeller
 ollama pull llama3.2:3b
 ollama pull mistral:7b
-
-# 2. Python ortamı
-git clone https://github.com/<kullanici>/Jarvis_AI-Asistan.git
-cd Jarvis_AI-Asistan
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
-
-# 3. Çalıştır
-python main.py
+ollama list          # iki model de listede olmalı
 ```
 
-Whisper modeli (`medium` için ~1,5 GB) ilk açılışta iner. El takip modeli (~7 MB) kamerayı ilk açtığında iner.
+**2. Projeyi indir**
+
+```powershell
+cd $HOME\Documents
+git clone https://github.com/Ibrahim-Taskiran/Jarvis_AI-Asistan.git
+cd Jarvis_AI-Asistan
+```
+
+Git yoksa: GitHub'da **Code → Download ZIP**'e tıkla, ZIP'i çıkar ve `cd` ile çıkan klasöre gir.
+
+**3. Sanal ortamı oluştur ve paketleri kur**
+
+```powershell
+python -m venv venv
+venv\Scripts\python -m pip install --upgrade pip
+venv\Scripts\python -m pip install -r requirements.txt
+```
+
+Yaklaşık 1 GB paket iner, birkaç dakika sürer.
+
+**4. Çalıştır**
+
+```powershell
+venv\Scripts\python main.py
+```
+
+İlk açılışta Whisper ses modeli (~1,5 GB) iner; hazır olana kadar durumda "YÜKLENİYOR" yazar. "JARVIS hazır" sesini duyunca konuş ya da `Spotify aç`, `merhaba` gibi bir komut yaz.
+El takip modeli (~7 MB) kamerayı ilk açtığında iner.
+
+**5. Sonraki açılışlar**
+
+Proje klasöründeki `start_jarvis.bat` dosyasına çift tıkla (konsol penceresi açılmaz) ya da masaüstü kısayolu oluştur (bkz. [Windows ile başlat](#windows-ile-başlat-isteğe-bağlı)).
+
+**Son sürüme güncelle**
+
+```powershell
+cd $HOME\Documents\Jarvis_AI-Asistan
+git pull
+venv\Scripts\python -m pip install -r requirements.txt
+```
 
 ### Daha doğal Türkçe ses (isteğe bağlı)
 
@@ -198,25 +237,30 @@ Jarvis_AI-Asistan/
 ├── modules/             # Uygulama, medya, git, dosya, tarayıcı, terminal, jest, sohbet ...
 ├── ui/window.py         # PyQt6 HUD penceresi
 ├── tests/               # pytest birim testleri (mikrofon / Ollama gerekmez)
-│   └── manual/          # Donanım kontrolleri: mikrofon, kamera, Ollama (elle çalıştırılır)
+│   └── manual/          # Donanım kontrolleri: mikrofon, Whisper, Ollama, kamera (elle çalıştırılır)
 ├── scripts/             # Kısayol ve Görev Zamanlayıcı kurulumu
 ├── assets/              # Simge
 ├── docs/                # Teknik dokümantasyon (PDF)
-└── start_jarvis.bat
+└── start_jarvis.bat     # JARVIS'i konsol penceresi açmadan başlatır
 ```
 
 ## Testler
 
 ```powershell
-pip install -r requirements-dev.txt
-python -m pytest -q
+venv\Scripts\python -m pip install -r requirements-dev.txt
+venv\Scripts\python -m pytest -q
 ```
 
-Birim testleri Ollama'yı, sesi ve kamerayı taklit eder. Donanım kontrolleri `tests/manual/` içindedir, örnek: `python -m tests.manual.check_listener_quick`.
+Birim testleri Ollama'yı, sesi ve kamerayı taklit eder. Donanım kontrolleri (mikrofon, Whisper, Ollama, kamera) `tests/manual/` içindedir, örnek: `venv\Scripts\python -m tests.manual.check_listener_quick`.
 
 ## Sorun giderme
 
 - **"Ollama'ya bağlanılamadı"**: Ollama'yı başlat (`ollama serve` ya da tepsi uygulaması). Kural tabanlı komutlar Ollama olmadan da çalışır.
+- **`python` tanınmıyor**: Python'u "Add python.exe to PATH" işaretli olarak yeniden kur ya da `python` yerine `py -3.12` yaz.
+- **`venv\Scripts\activate` engellendi (execution policy)**: etkinleştirmen gerekmez; yukarıdaki gibi `venv\Scripts\python ...` kullan. Ya da bir kez `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` çalıştır.
+- **"Missing expression after unary operator '!'"**: komutun başındaki `!` işaretini sil ve komutu proje klasöründe çalıştır.
+- **DLL load failed (PyQt6, ctranslate2)**: [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) kur.
+- **Whisper GPU hatası (cuDNN / cuBLAS)**: JARVIS otomatik olarak CPU'ya geçer. GPU kullanmak için: `venv\Scripts\python -m pip install nvidia-cublas-cu12 nvidia-cudnn-cu12==9.*`
 - **"'model' modeli yok"**: `ollama pull <model>` çalıştır.
 - **Hiç duymuyor / her şeyi duyuyor**: `config_local.py` içinde `SILENCE_THRESHOLD` (ya da `MIC_DEVICE`) değerini değiştir. `python -m tests.manual.check_mic_diagnostic` ses seviyelerini gösterir.
 - **CPU'da tanıma yavaş**: `WHISPER_MODEL = "small"` ve `WHISPER_BEAM_SIZE = 1` kullan.

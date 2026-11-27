@@ -5,7 +5,7 @@
 <h1 align="center">JARVIS — Local AI Desktop Assistant</h1>
 
 <p align="center">
-  <b>English</b> · <a href="README.tr.md">Türkçe</a>
+  🇬🇧 <b>English</b> · 🇹🇷 <a href="README.tr.md">Türkçe</a>
 </p>
 
 <p align="center">
@@ -49,31 +49,70 @@ graph LR
 
 ## Requirements
 
-- Windows 10/11
-- Python 3.10 – 3.13
-- [Ollama](https://ollama.com/download) (or a free API key, see [AI provider](#ai-provider))
-- Microphone (webcam optional)
-- NVIDIA GPU optional. Whisper uses CUDA automatically when available, otherwise CPU.
+| Item | Notes |
+| :--- | :--- |
+| Windows 10 / 11 | 64-bit |
+| [Python 3.10 – 3.13](https://www.python.org/downloads/) | Tick **"Add python.exe to PATH"** in the installer |
+| [Git](https://git-scm.com/download/win) | Optional; you can download the ZIP instead |
+| [Ollama](https://ollama.com/download) | Runs the language models locally |
+| Microphone | Webcam optional (gesture control) |
+| ~8 GB free disk, 8 GB+ RAM | Models: ~2 GB (Llama 3.2 3B) + ~4 GB (Mistral 7B) + ~1.5 GB (Whisper) |
+| NVIDIA GPU | Optional. Whisper uses CUDA when available, otherwise CPU |
 
 ## Installation
 
+Run every command in **PowerShell** (Start menu → "PowerShell"). Do not type the `!` prefix you may see in chat tools.
+
+**1. Install Ollama and download the models**
+
+Install Ollama from [ollama.com/download](https://ollama.com/download). It starts automatically and shows a llama icon in the tray. Then:
+
 ```powershell
-# 1. Models
 ollama pull llama3.2:3b
 ollama pull mistral:7b
-
-# 2. Python environment
-git clone https://github.com/<you>/Jarvis_AI-Asistan.git
-cd Jarvis_AI-Asistan
-python -m venv venv
-venv\Scripts\activate
-pip install -r requirements.txt
-
-# 3. Run
-python main.py
+ollama list          # both models should be listed
 ```
 
-The Whisper model (~1.5 GB for `medium`) downloads on first start. The hand-tracking model (~7 MB) downloads the first time you turn on the camera.
+**2. Download the project**
+
+```powershell
+cd $HOME\Documents
+git clone https://github.com/Ibrahim-Taskiran/Jarvis_AI-Asistan.git
+cd Jarvis_AI-Asistan
+```
+
+Without Git: on GitHub click **Code → Download ZIP**, extract it, then `cd` into the extracted folder.
+
+**3. Create a virtual environment and install the packages**
+
+```powershell
+python -m venv venv
+venv\Scripts\python -m pip install --upgrade pip
+venv\Scripts\python -m pip install -r requirements.txt
+```
+
+This downloads ~1 GB of packages and takes a few minutes.
+
+**4. Run**
+
+```powershell
+venv\Scripts\python main.py
+```
+
+On first start the Whisper speech model (~1.5 GB) downloads; the status shows "YÜKLENİYOR" until it is ready. When you hear "JARVIS hazır", speak or type a command such as `Spotify aç` or `merhaba`.
+The hand-tracking model (~7 MB) downloads the first time you turn on the camera.
+
+**5. Later runs**
+
+Double-click `start_jarvis.bat` in the project folder (no console window), or create a desktop shortcut (see [Start with Windows](#start-with-windows-optional)).
+
+**Update to the latest version**
+
+```powershell
+cd $HOME\Documents\Jarvis_AI-Asistan
+git pull
+venv\Scripts\python -m pip install -r requirements.txt
+```
 
 ### Better Turkish voice (optional)
 
@@ -198,25 +237,30 @@ Jarvis_AI-Asistan/
 ├── modules/             # Apps, media, git, files, browser, terminal, gestures, chat ...
 ├── ui/window.py         # PyQt6 HUD
 ├── tests/               # pytest unit tests (no mic / Ollama needed)
-│   └── manual/          # Hardware checks: mic, camera, Ollama (run by hand)
+│   └── manual/          # Hardware checks: mic, Whisper, Ollama, camera (run by hand)
 ├── scripts/             # Shortcut and Task Scheduler setup
 ├── assets/              # Icon
 ├── docs/                # Technical documentation (PDF, Turkish)
-└── start_jarvis.bat
+└── start_jarvis.bat     # Starts JARVIS without a console window
 ```
 
 ## Tests
 
 ```powershell
-pip install -r requirements-dev.txt
-python -m pytest -q
+venv\Scripts\python -m pip install -r requirements-dev.txt
+venv\Scripts\python -m pytest -q
 ```
 
-Unit tests mock Ollama, audio and the camera. Hardware checks live in `tests/manual/`, for example `python -m tests.manual.check_listener_quick`.
+Unit tests mock Ollama, audio and the camera. Hardware checks live in `tests/manual/` (microphone, Whisper, Ollama, camera), for example `venv\Scripts\python -m tests.manual.check_listener_quick`.
 
 ## Troubleshooting
 
 - **"Ollama'ya bağlanılamadı"**: start Ollama (`ollama serve` or the tray app). Rule-based commands still work without it.
+- **`python` is not recognized**: reinstall Python with "Add python.exe to PATH" ticked, or use `py -3.12` instead of `python`.
+- **`venv\Scripts\activate` is blocked (execution policy)**: you do not need to activate; use `venv\Scripts\python ...` as above. Or run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
+- **"Missing expression after unary operator '!'"**: remove the `!` at the start of the command and run it inside the project folder.
+- **DLL load failed (PyQt6, ctranslate2)**: install the [Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+- **Whisper GPU errors (cuDNN / cuBLAS)**: JARVIS falls back to CPU automatically. To use the GPU: `venv\Scripts\python -m pip install nvidia-cublas-cu12 nvidia-cudnn-cu12==9.*`
 - **"'model' modeli yok"**: run `ollama pull <model>`.
 - **It hears nothing / hears everything**: change `SILENCE_THRESHOLD` (or `MIC_DEVICE`) in `config_local.py`. `python -m tests.manual.check_mic_diagnostic` shows your levels.
 - **Slow recognition on CPU**: use `WHISPER_MODEL = "small"` and `WHISPER_BEAM_SIZE = 1`.

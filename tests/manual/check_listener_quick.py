@@ -1,6 +1,6 @@
 """
 Hizli listener testi - mikrofonu 1 kez dinleyip sonucu ekrana basar.
-Kullanim:  python tests/test_listener_quick.py
+Kullanim:  python -m tests.manual.check_listener_quick
 """
 
 import sys, os, logging

@@ -1,6 +1,6 @@
 """
 Hızlı Jest Yöneticisi Testi - 6 hareketi test etmek için.
-Kullanım:  python tests/test_gesture_manager_quick.py
+Kullanım:  python -m tests.manual.check_gesture_manager_quick
 """
 
 import sys, os, time, logging
