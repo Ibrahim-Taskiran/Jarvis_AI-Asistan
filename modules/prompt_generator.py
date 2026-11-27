@@ -5,13 +5,14 @@ Projelerin yapısına veya değişen dosyalara bakarak AI destekli (Ollama) meti
 
 import os
 import logging
-import ollama
 from pathlib import Path
 
-# Config'i projenin kök dizininden içe aktarabilmek için
-import sys
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
 from config import COMPLEX_MODEL
+from core import llm
+from modules.file_manager import walk_limited
+
+MAX_TREE_LINES = 200
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +29,11 @@ class PromptGenerator:
             return {"success": False, "message": "Proje dizini bulunamadı."}
             
         structure = []
-        for root, dirs, files in os.walk(path):
-            dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ('__pycache__', 'venv', 'node_modules')]
-            level = str(root).replace(str(path), '').count(os.sep)
+        for root, dirs, files in walk_limited(path, max_depth=3):
+            if len(structure) >= MAX_TREE_LINES:
+                structure.append("...")
+                break
+            level = len(Path(root).relative_to(path).parts)
             indent = ' ' * 4 * level
             structure.append(f"{indent}{os.path.basename(root)}/")
             subindent = ' ' * 4 * (level + 1)
@@ -47,7 +50,7 @@ class PromptGenerator:
             try:
                 with open(readme_path, "r", encoding="utf-8") as f:
                     readme_content = f.read(1000)
-            except:
+            except OSError:
                 pass
                 
         system_prompt = (
@@ -62,18 +65,15 @@ class PromptGenerator:
             user_message += f"README Özeti:\n{readme_content}\n"
             
         try:
-            response = ollama.chat(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_message}
-                ]
-            )
-            result_text = response.get("message", {}).get("content", "")
-            return {"success": True, "message": result_text.strip()}
+            result_text = llm.chat(self.model, [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ], temperature=0.5, max_tokens=1200).strip()
+            return {"success": True, "message": f"{path.name} için prompt hazır, panoya kopyalandı.",
+                    "display": result_text, "clipboard": result_text}
         except Exception as e:
             logger.error(f"Prompt hatası: {e}")
-            return {"success": False, "message": f"Yapay zeka ile bağlantı kurulamadı: {e}"}
+            return {"success": False, "message": str(e)}
 
     def generate_commit_message(self, changed_files: list[str]) -> dict:
         """Değişen dosya listesinden profesyonel bir commit mesajı çıkarır."""
@@ -91,15 +91,11 @@ class PromptGenerator:
         user_message = f"Değişen Dosyalar:\n{files_str}"
         
         try:
-            response = ollama.chat(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_message}
-                ]
-            )
-            result_text = response.get("message", {}).get("content", "")
+            result_text = llm.chat(self.model, [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_message},
+            ], temperature=0.2, max_tokens=60)
             return {"success": True, "message": result_text.strip()}
         except Exception as e:
             logger.error(f"Commit mesajı hatası: {e}")
-            return {"success": False, "message": f"Yapay zeka ile bağlantı kurulamadı: {e}"}
+            return {"success": False, "message": str(e)}

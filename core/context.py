@@ -21,6 +21,8 @@ class ContextManager:
 
     def __init__(self, memory_manager: MemoryManager = None):
         self.memory = memory_manager or MemoryManager()
+        # JARVIS penceresine yazı yazarken aktif pencere JARVIS olur; son projeyi hatırla
+        self._last_project: str | None = None
 
     def get_active_window(self) -> str:
         """Kullanıcının o an odaklandığı pencerenin başlığını döndürür."""
@@ -48,7 +50,7 @@ class ContextManager:
                 proc = psutil.Process(pid)
                 return proc.name()
             return ""
-        except Exception as e:
+        except Exception:
             return ""
 
     def get_active_project(self) -> str | None:
@@ -78,6 +80,10 @@ class ContextManager:
         """Aktif pencere, aktif proje ve en son komutu içeren bir özet döndürür."""
         active_window = self.get_active_window()
         active_project = self.get_active_project()
+        if active_project:
+            self._last_project = active_project
+        else:
+            active_project = self._last_project
         
         last_cmd = self.memory.get_last_command()
         last_action = last_cmd["action"] if last_cmd else None

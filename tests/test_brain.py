@@ -1,82 +1,74 @@
-"""
-test_brain.py - Brain modulu hizli dogrulama testi
-Ollama llama3.2:3b modeline "Spotify'i ac" komutu gonderir
-ve gecerli bir JSON yanit aldigini dogrular.
-"""
+import pytest
 
-import sys
-import os
-import io
-import json
-
-# Windows konsol encoding fix
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
-sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
-
-# Brain modulunu import et
-from core.brain import Brain
+from core import llm
+from core.brain import Brain, BrainError
 
 
-def main():
-    print("=" * 60)
-    print("  JARVIS Brain Modulu - Test")
-    print("=" * 60)
-
-    # 1. Brain'i SIMPLE model ile baslat
-    brain = Brain(use_complex=False)
-    status = brain.get_status()
-    print(f"\n[OK] Brain baslatildi")
-    print(f"   Model    : {status['model']}")
-    print(f"   Basit    : {status['simple_model']}")
-    print(f"   Karmasik : {status['complex_model']}")
-
-    # 2. Test komutu gonder
-    test_command = "Spotify'i ac"
-    print(f"\n[SEND] Komut gonderiliyor: \"{test_command}\"")
-    print("   Ollama'dan yanit bekleniyor...\n")
-
-    result = brain.think(test_command)
-
-    # 3. Sonucu degerlendir
-    if result is None:
-        print("[FAIL] BASARISIZ: JSON yanit alinamadi!")
-        sys.exit(1)
-
-    print(f"[RECV] Alinan JSON yanit:")
-    print(f"   {json.dumps(result, ensure_ascii=False, indent=2)}")
-
-    # 4. Yapi dogrulama
-    errors = []
-    if "action" not in result:
-        errors.append("'action' alani eksik")
-    if "params" not in result:
-        errors.append("'params' alani eksik")
-    if "confirm" not in result:
-        errors.append("'confirm' alani eksik")
-
-    if result.get("action") != "open_app":
-        errors.append(f"Beklenen action: 'open_app', Alinan: '{result.get('action')}'")
-
-    if result.get("params", {}).get("app", "").lower() != "spotify":
-        errors.append(f"Beklenen app: 'spotify', Alinan: '{result.get('params', {}).get('app')}'")
-
-    if result.get("confirm") is not False:
-        errors.append(f"Beklenen confirm: false, Alinan: {result.get('confirm')}")
-
-    if errors:
-        print(f"\n[WARN] Uyarilar ({len(errors)}):")
-        for e in errors:
-            print(f"   - {e}")
-    else:
-        print("\n[PASS] TUM DOGRULAMALAR BASARILI!")
-        print("   + action  = open_app")
-        print("   + app     = spotify")
-        print("   + confirm = false")
-
-    print(f"\n{'=' * 60}")
-    print(f"  Test tamamlandi.")
-    print(f"{'=' * 60}")
+def fake_chat(content):
+    return lambda *a, **kw: content
 
 
-if __name__ == "__main__":
-    main()
+def test_extract_json_variants():
+    assert Brain._extract_json('{"action": "open_app"}') == {"action": "open_app"}
+    assert Brain._extract_json('```json\n{"action": "x"}\n```') == {"action": "x"}
+    assert Brain._extract_json('Tabii: {"action": "y", "params": {}} tamam') == {"action": "y", "params": {}}
+    assert Brain._extract_json("json yok") is None
+    assert Brain._extract_json("[1, 2]") is None
+
+
+def test_think_normalizes_and_forces_confirm(monkeypatch):
+    monkeypatch.setattr(llm, "chat", fake_chat('{"action": "shutdown"}'))
+    r = Brain().think("bilgisayarı kapat")
+    assert r == {"action": "shutdown", "params": {}, "confirm": True}
+
+
+def test_think_invalid_output_falls_back(monkeypatch):
+    monkeypatch.setattr(llm, "chat", fake_chat("anlamadım"))
+    assert Brain().think("???")["action"] == "free_chat"
+
+
+def test_think_connection_error(monkeypatch):
+    def boom(*a, **kw):
+        raise llm.LLMConnectionError("bağlanılamadı")
+    monkeypatch.setattr(llm, "chat", boom)
+    with pytest.raises(BrainError):
+        Brain().think("spotify aç")
+
+
+def test_history_is_capped(monkeypatch):
+    monkeypatch.setattr(llm, "chat", fake_chat('{"action": "free_chat"}'))
+    b = Brain()
+    for i in range(10):
+        b.think(f"mesaj {i}")
+    assert len(b.conversation_history) == Brain.MAX_HISTORY
+
+
+def test_context_added_to_messages():
+    msgs = Brain()._build_messages("push yap", {"active_project": "Jarvis"})
+    assert any("Jarvis" in m["content"] for m in msgs if m["role"] == "system")
+
+
+def test_openai_compatible_provider(monkeypatch):
+    import httpx
+    sent = {}
+
+    def fake_post(url, json, headers, timeout):
+        sent.update(url=url, json=json, headers=headers)
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"action": "camera_on"}'}}]})
+
+    monkeypatch.setattr(llm, "LLM_PROVIDER", "openai")
+    monkeypatch.setattr(llm, "LLM_BASE_URL", "https://api.example.com/v1/")
+    monkeypatch.setattr(llm, "LLM_API_KEY", "anahtar")
+    monkeypatch.setattr(httpx, "post", fake_post)
+    assert Brain().think("kamera aç")["action"] == "camera_on"
+    assert sent["url"] == "https://api.example.com/v1/chat/completions"
+    assert sent["json"]["response_format"] == {"type": "json_object"}
+    assert sent["headers"]["Authorization"] == "Bearer anahtar"
+
+
+def test_openai_bad_key(monkeypatch):
+    import httpx
+    monkeypatch.setattr(llm, "LLM_PROVIDER", "openai")
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: httpx.Response(401, json={}))
+    with pytest.raises(llm.LLMError, match="anahtar"):
+        llm.chat("m", [{"role": "user", "content": "x"}])

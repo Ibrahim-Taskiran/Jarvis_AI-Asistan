@@ -6,7 +6,7 @@ Kullanim:  python tests/test_listener_quick.py
 import sys, os, logging
 
 # Proje kokunu path'e ekle
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 # Windows konsol encoding sorunu icin
 sys.stdout.reconfigure(encoding="utf-8")

@@ -1,108 +1,65 @@
 """
 core/router.py - JARVIS Komut Yönlendirici
-Gelen aksiyonu analiz ederek hangi modelin (simple/complex)
-ve hangi modülün kullanılacağına karar verir.
+Aksiyonun hangi modele (simple/complex) ve hangi modüle gideceğini belirler.
 """
 
 import logging
 
+from config import SIMPLE_MODEL, COMPLEX_MODEL
+
 logger = logging.getLogger(__name__)
 
-# ── Model Sınıflandırması ────────────────────────────────────────────────────
-SIMPLE_COMMANDS = [
-    "open_app", "close_app", "shutdown", "restart",
-    "volume_control", "git_push", "git_pull", "git_status",
-    "git_fetch", "open_browser", "media_control", "run_terminal",
-    "camera_on", "camera_off", "free_chat",
-]
-
-COMPLEX_COMMANDS = [
-    "generate_prompt", "analyze_code", "summarize_file",
-    "create_readme", "organize_files", "daily_summary",
-]
-
-# ── Action → Module Eşlemesi ─────────────────────────────────────────────────
-ACTION_MODULE_MAP = {
-    # Uygulama yönetimi
-    "open_app":        "app_manager",
-    "close_app":       "app_manager",
-
-    # Sistem işlemleri
-    "shutdown":        "system_control",
-    "restart":         "system_control",
-    "volume_control":  "system_control",
-
-    # Git işlemleri
-    "git_push":        "git_manager",
-    "git_pull":        "git_manager",
-    "git_status":      "git_manager",
-    "git_fetch":       "git_manager",
-
-    # Tarayıcı & medya
-    "open_browser":    "browser_manager",
-    "media_control":   "media_manager",
-
-    # Jest ve Kamera Kontrolü
-    "camera_on":       "gesture_manager",
-    "camera_off":      "gesture_manager",
-
-    # Terminal
-    "run_terminal":    "terminal_manager",
-
-    # Karmaşık / LLM-destekli işlemler
-    "generate_prompt": "llm_tools",
-    "analyze_code":    "llm_tools",
-    "summarize_file":  "llm_tools",
-    "create_readme":   "llm_tools",
-
-    # Dosya & özet
-    "organize_files":  "file_manager",
-    "daily_summary":   "daily_manager",
-
-    # Serbest sohbet
-    "free_chat":       "free_chat",
+# Modül eşlemesi. Sıra: aksiyon → (modül, karmaşık mı?)
+ACTIONS: dict[str, tuple[str, bool]] = {
+    "open_app":        ("app_manager", False),
+    "close_app":       ("app_manager", False),
+    "shutdown":        ("system_control", False),
+    "restart":         ("system_control", False),
+    "cancel_shutdown": ("system_control", False),
+    "volume_control":  ("media_manager", False),
+    "media_control":   ("media_manager", False),
+    "git_push":        ("git_manager", False),
+    "git_pull":        ("git_manager", False),
+    "git_status":      ("git_manager", False),
+    "git_fetch":       ("git_manager", False),
+    "open_browser":    ("browser_manager", False),
+    "camera_on":       ("gesture_manager", False),
+    "camera_off":      ("gesture_manager", False),
+    "run_terminal":    ("terminal_manager", False),
+    "organize_files":  ("file_manager", True),
+    "summarize_file":  ("file_manager", True),
+    "create_readme":   ("file_manager", True),
+    "generate_prompt": ("prompt_generator", True),
+    "daily_summary":   ("daily_summary", True),
+    "free_chat":       ("free_chat", True),
 }
+
+# Geriye dönük uyumluluk için listeler
+SIMPLE_COMMANDS = [a for a, (_, c) in ACTIONS.items() if not c]
+COMPLEX_COMMANDS = [a for a, (_, c) in ACTIONS.items() if c]
+ACTION_MODULE_MAP = {a: m for a, (m, _) in ACTIONS.items()}
 
 
 def route(action: str) -> dict:
     """
-    Verilen aksiyona göre kullanılacak modeli ve modülü belirler.
-
-    Args:
-        action: Brain'den gelen aksiyon adı (ör: "open_app", "git_push").
-
     Returns:
-        dict: {"model": "simple"|"complex", "module": "<modül_adı>"|"unknown"}
+        {"model": "simple"|"complex", "model_name": "<ollama modeli>", "module": "<modül>"}
+        Bilinmeyen aksiyonlar free_chat'e gider.
     """
-    # Model belirleme
-    if action in SIMPLE_COMMANDS:
-        model = "simple"
-    elif action in COMPLEX_COMMANDS:
-        model = "complex"
-    else:
-        model = "complex"  # Bilinmeyen aksiyonlar free_chat'e yönlendirilir
-        logger.info(f"Tanınmayan aksiyon '{action}', free_chat modülüne yönlendiriliyor.")
-
-    # Modül belirleme
-    module = ACTION_MODULE_MAP.get(action, "free_chat")
-
-    if module == "free_chat" and action not in ACTION_MODULE_MAP:
-        logger.info(f"Tanınmayan aksiyon '{action}', free_chat modülüne yönlendiriliyor")
-
-    result = {"model": model, "module": module}
-    logger.info(f"Route: {action} → model={model}, module={module}")
-
-    return result
-
-
-def get_all_actions() -> dict:
-    """Tüm desteklenen aksiyonları ve eşlemelerini döndürür."""
+    module, is_complex = ACTIONS.get(action, ("free_chat", True))
+    if action not in ACTIONS:
+        logger.info(f"Tanınmayan aksiyon '{action}', free_chat'e yönlendiriliyor.")
+    kind = "complex" if is_complex else "simple"
     return {
-        action: {"model": "simple" if action in SIMPLE_COMMANDS else "complex", "module": module}
-        for action, module in ACTION_MODULE_MAP.items()
+        "model": kind,
+        "model_name": COMPLEX_MODEL if is_complex else SIMPLE_MODEL,
+        "module": module,
     }
 
 
+def get_all_actions() -> dict:
+    return {a: route(a) for a in ACTIONS}
+
+
 def is_known_action(action: str) -> bool:
-    """Aksiyonun tanımlı olup olmadığını kontrol eder."""
-    return action in ACTION_MODULE_MAP
+    return action in ACTIONS

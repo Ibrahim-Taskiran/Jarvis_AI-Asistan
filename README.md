@@ -1,184 +1,227 @@
-# JARVIS — Personal Local AI Desktop Assistant
-
 <p align="center">
-  <img src="jarvis.ico" alt="JARVIS Logo" width="128" height="128">
+  <img src="assets/jarvis.ico" alt="JARVIS" width="110">
 </p>
 
-JARVIS is a fully offline, high-performance, and privacy-first local AI Desktop Assistant designed specifically for Windows 11. It combines state-of-the-art **Speech-to-Text (Faster-Whisper)**, **Local LLMs (via Ollama)**, and **Offline Text-to-Speech (Piper / pyttsx3)** with a transparent overlay PyQt6 desktop UI to offer full-fledged voice control, system administration, and automation.
+<h1 align="center">JARVIS — Local AI Desktop Assistant</h1>
+
+<p align="center">
+  <b>English</b> · <a href="README.tr.md">Türkçe</a>
+</p>
+
+<p align="center">
+  Offline, privacy-first voice assistant for Windows. Turkish speech in, actions and spoken answers out.<br>
+  Faster-Whisper · Ollama (Llama 3.2 / Mistral) · Piper TTS · PyQt6 · MediaPipe
+</p>
 
 ---
 
-## 🌟 Key Features
+## Features
 
-- **100% Local & Private**: No cloud APIs, no subscription fees, and no internet connection required. Your voice and data never leave your PC.
-- **Intelligent Model Router**: Dynamically swaps and runs LLMs based on task complexity (uses Llama 3.2 3B for sub-second system commands and Mistral 7B for complex coding, prompt engineering, and file summaries).
-- **Voice-First Navigation**: Whisper-powered speech recognition optimized for Turkish, with automatic fallback and silent wake/sleep modes.
-- **Rich Module Integration**:
-  - 🖥️ **System Management**: Open/close apps (Spotify, CS2, etc.), manage volume, shutdown, or restart (with safety confirmation).
-  - 🐙 **Git Automation**: Full repository management using voice commands (`git status`, `git pull`, automated commit message generation with Mistral, and safe `force push` controls).
-  - 🚀 **IDE & Prompt Utility**: Create new projects, launch IDEs, and generate pre-optimized engineering prompts for Cursor or Windsurf.
-  - 🐚 **Terminal Automator**: Update pip packages, initialize virtual environments, or run custom terminal tasks.
-  - 📁 **File & Document Assistant**: Automatically organize folders, clean directory clutter, or generate summaries of PDF files.
-  - 🎵 **Media & Web Control**: Play/pause/skip Spotify tracks, adjust system volume, and search the web using Opera or standard browsers.
-- **Active Context Awareness**: Automatically tracks your active Windows application and focus directory, understanding contextual voice commands like *"Upload this project to GitHub"* natively.
-- **Persistent Memory & Logging**: SQLite database retains activity history to power context-recall commands, paired with low-overhead 30-day rotating logs.
+- **Fully local by default.** Speech recognition, LLMs and TTS run on your PC. No cloud, no API keys, no subscription.
+- **Pluggable AI.** Use local Ollama, or any free OpenAI-compatible API (Groq, LM Studio, OpenRouter) with one setting.
+- **Voice and text.** Talk to it, or type into the HUD window. Both go through the same command queue.
+- **Fast path for common commands.** "Sesi kıs", "kamerayı aç", "Spotify aç" are matched by rules in milliseconds; the LLM is only used when needed.
+- **Two-model routing.** Llama 3.2 3B turns commands into JSON actions; Mistral 7B handles chat, summaries and prompt generation.
+- **Interrupt and stop.** Say "dur" / "yeter", press `Esc`, or just start a new command while JARVIS is talking. Its own voice is filtered out (echo detection).
+- **Safe confirmations.** Shutdown, restart and terminal commands ask "emin misin?" first. Answer "evet" / "hayır" by voice or text.
+- **Sleep mode.** After 10 idle minutes (configurable) JARVIS only reacts to the wake word "Jarvis".
+- **Gesture control.** Webcam hand gestures for play/pause, volume, scroll and show-desktop.
+- **Modules:** apps (config + Start Menu auto-discovery), system volume and media keys, Git (status / pull / fetch / push with auto commit message), web and YouTube search, file open/create/find, PDF/Word/text summaries, desktop organizer, project README and AI prompt generator, daily summary, terminal commands.
+- **Small HUD.** Always-on-top, draggable, scrollable results, command history (`↑`), copy result, tray icon, single instance.
 
----
-
-## ⚙️ System Architecture
+## How it works
 
 ```mermaid
-graph TD
-    A[Microphone Input] -->|Audio| B[Faster-Whisper Medium]
-    B -->|Turkish Text| C[Model Router]
-    C -->|Simple Command < 1s| D[Ollama Llama 3.2 3B]
-    C -->|Complex Command 3-5s| E[Ollama Mistral 7B]
-    D -->|JSON Action| F[Python Command Router]
-    E -->|JSON Action| F
-    F -->|System Execution| G[Executor Modules]
-    G -->|Update State| H[PyQt6 Overlay GUI]
-    G -->|Voice Output| I[TTS Module: Piper / pyttsx3]
+graph LR
+    A[Microphone] --> B[Faster-Whisper]
+    T[Text input] --> Q[Command queue]
+    B --> Q
+    Q --> R{Rule match?}
+    R -- yes --> M[Modules]
+    R -- no --> L[Small model<br/>JSON action]
+    L --> M
+    L -- chat / unknown --> C[Large model<br/>free chat]
+    M --> U[PyQt6 HUD]
+    M --> S[Piper / pyttsx3 TTS]
+    C --> U
+    C --> S
 ```
 
----
+## Requirements
 
-## 🧠 Model Routing & Decision Logic
+- Windows 10/11
+- Python 3.10 – 3.13
+- [Ollama](https://ollama.com/download) (or a free API key, see [AI provider](#ai-provider))
+- Microphone (webcam optional)
+- NVIDIA GPU optional. Whisper uses CUDA automatically when available, otherwise CPU.
 
-To maintain optimal CPU/GPU usage on standard desktop setups (e.g., 6GB VRAM GPUs like the RTX 3060), JARVIS employs a smart **Model Router** that manages Ollama model loading.
+## Installation
 
-| Command Complexity | Model Used | Typical Response Time | Example Command |
-| :--- | :--- | :--- | :--- |
-| **Simple Actions** | Llama 3.2 (3B) | **~1.0 second** | *"Open Spotify"* / *"Set volume to 50%"* / *"Git Pull"* |
-| **Complex Tasks** | Mistral (7B) | **~3.0 - 5.0 seconds** | *"Summarize this PDF"* / *"Generate prompt for Cursor"* |
-
-*Note: Models are loaded and freed dynamically. Both models do not sit in RAM simultaneously, keeping hardware VRAM clear for gaming or heavy development work.*
-
----
-
-## 📁 Repository Structure
-
-```
-jarvis/
-├── core/
-│   ├── brain.py          # Ollama LLM integration
-│   ├── context.py        # Active window and focus context tracking
-│   ├── listener.py       # Whisper speech recognition pipeline
-│   ├── memory.py         # SQLite memory database interface
-│   ├── router.py         # Model selector & module director
-│   ├── safety.py         # Multi-step safety voice-confirmation system
-│   └── tts.py            # Offline Piper / pyttsx3 TTS engine
-├── modules/
-│   ├── app_manager.py    # Application launching and shutdown
-│   ├── browser_manager.py# Desktop browser and navigation control
-│   ├── daily_summary.py  # Startup briefings (commits, files, status)
-│   ├── file_manager.py   # File system organizers & PDF summarizers
-│   ├── free_chat.py      # Conversational LLM chat module
-│   ├── git_manager.py    # Local Git automation commands
-│   ├── media_manager.py  # Keyboard hotkeys and music controllers
-│   ├── prompt_generator.py# Cursor/Windsurf AI code generation prompts
-│   └── terminal_manager.py# Virtual environment and shell executors
-├── ui/
-│   └── window.py         # Transparent, stateful PyQt6 overlay GUI
-├── tests/                # Test suite for modular integration tests
-│   ├── __init__.py
-│   └── test_*.py         # (14 specific test scripts)
-├── data/                 # Ignored SQLite storage & logs
-├── setup_jarvis.ps1      # Creates desktop shortcut & configures Startup
-├── setup_scheduler.ps1  # Silently schedules launch with elevated privileges
-├── start_jarvis.bat      # Startup execution script
-├── config.py             # Global variables, models, and path definitions
-├── requirements.txt      # Python dependencies
-└── README.md             # Project documentation (this file)
-```
-
----
-
-## 🚀 Installation & Setup
-
-Follow these steps to set up JARVIS on your Windows 11 machine:
-
-### Step 1: Install Ollama & Pull Models
-1. Download and install **Ollama** from the official website: [ollama.com](https://ollama.com).
-2. Open your terminal (PowerShell or Command Prompt) and pull the necessary models:
-   ```powershell
-   ollama pull llama3.2:3b
-   ollama pull mistral:7b
-   ```
-
-### Step 2: Set Up Python Environment
-Clone the repository and set up a Python virtual environment:
 ```powershell
-# Create a virtual environment
+# 1. Models
+ollama pull llama3.2:3b
+ollama pull mistral:7b
+
+# 2. Python environment
+git clone https://github.com/<you>/Jarvis_AI-Asistan.git
+cd Jarvis_AI-Asistan
 python -m venv venv
 venv\Scripts\activate
-
-# Install the dependencies
 pip install -r requirements.txt
-```
 
-### Step 3: Configure Settings
-Open `config.py` in your editor and configure the execution variables, paths, and application shortcuts:
-```python
-APPS = {
-    "cs2": "C:/Program Files (x86)/Steam/steamapps/common/Counter-Strike Global Offensive/game/bin/win64/cs2.exe",
-    "spotify": "C:/Users/[YourUser]/AppData/Roaming/Spotify/Spotify.exe",
-    "opera": "C:/Users/[YourUser]/AppData/Local/Programs/Opera/launcher.exe",
-    "cursor": "C:/Users/[YourUser]/AppData/Local/Programs/cursor/Cursor.exe",
-}
-
-DEFAULT_GIT_PATH = "C:/Users/[YourUser]/Projects"
-WHISPER_LANGUAGE = "tr"
-WHISPER_MODEL = "medium"
-SLEEP_TIMEOUT_MINUTES = 10
-LOG_RETENTION_DAYS = 30
-```
-
-### Step 4: Run Windows Integration Scripts
-To automate launching JARVIS on Startup, run the provided scripts with elevated Administrator permissions:
-
-1. **Local Shortcut & Icon Generation:**
-   ```powershell
-   .\setup_jarvis.ps1
-   ```
-   *This converts the PNG assets, builds a dedicated `jarvis.ico`, adds an admin-level Desktop Shortcut, and copies the launch script to the Windows Startup folder.*
-
-2. **Silently Schedule Task (UAC Bypass):**
-   ```powershell
-   .\setup_scheduler.ps1
-   ```
-   *This registers a Task Scheduler entry to start JARVIS completely silently in minimized mode immediately at login, bypassing Windows User Account Control (UAC) prompts.*
-
----
-
-## 🖥️ Usage Guide
-
-Run JARVIS by clicking the Desktop shortcut, or run it directly from your activated virtual environment:
-```powershell
+# 3. Run
 python main.py
 ```
 
-### Desktop Overlay UI States:
-- 🔵 **Blue (Listening...)**: JARVIS is active and waiting for a voice command.
-- 🟡 **Yellow (Processing...)**: Voice command is captured and the Ollama model is thinking.
-- 🟢 **Green (Success)**: The command has successfully completed.
-- 🔴 **Red (Error)**: There was a system error or command mismatch.
+The Whisper model (~1.5 GB for `medium`) downloads on first start. The hand-tracking model (~7 MB) downloads the first time you turn on the camera.
 
-### Voice Examples (Turkish):
-- *"Spotify'ı aç"* (Opens Spotify)
-- *"Projeyi GitHub'a yükle"* (Automatically adds, commits, and pushes modified files)
-- *"CS2'yi aç"* (Launches Counter-Strike 2)
-- *"Bilgisayarı kapat"* (System will ask *"Emin misiniz?"* -> respond *"Evet"* to trigger shutdown)
-- *"Cursor için prompt üret"* (Mistral generates pre-formatted context prompts for code analysis)
+### Better Turkish voice (optional)
 
----
+Without Piper, JARVIS uses the Windows voice through `pyttsx3`. For a natural Turkish voice:
 
-## ⚠️ Limitations & Disclaimers
+1. Download `piper_windows_amd64.zip` from [Piper releases](https://github.com/rhasspy/piper/releases) and extract it to `piper/` (so `piper/piper.exe` exists).
+2. Download `tr_TR-dfki-medium.onnx` and `tr_TR-dfki-medium.onnx.json` from [piper-voices](https://huggingface.co/rhasspy/piper-voices/tree/main/tr/tr_TR/dfki/medium) into `piper/voices/`.
 
-- **Voice Commands**: The core model is fine-tuned to receive Turkish voice inputs, but system instructions are formatted in English inside the LLM prompt to ensure the highest JSON accuracy.
-- **Active Writing**: JARVIS cannot type directly into other active application windows (like the AI prompt input of Cursor/Windsurf). It generates prompts and places them on your clipboard or displays them in a popup window for you to copy and paste.
-- **Local TTS Fallback**: When high-quality Piper models are absent, the application gracefully drops back to native `pyttsx3` voices.
+### Start with Windows (optional)
 
----
+```powershell
+# Desktop shortcut (+ Startup folder with -Startup)
+powershell -ExecutionPolicy Bypass -File scripts\setup_shortcut.ps1 -Startup
 
-## 📄 License
-This project is open-source and available under the MIT License.
+# Or: scheduled task with admin rights, no UAC prompt (run in an admin PowerShell)
+powershell -ExecutionPolicy Bypass -File scripts\setup_scheduler.ps1
+```
+
+`start_jarvis.bat` starts JARVIS without a console window (`pythonw`). Logs go to `data/logs/`.
+
+## Configuration
+
+Defaults live in `config.py` and work out of the box. Put your personal changes in a new `config_local.py` (git-ignored); every variable there overrides `config.py`:
+
+```python
+# config_local.py
+APPS = {
+    "spotify": "shell:AppsFolder\\SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+    "discord": r"C:\Users\me\AppData\Local\Discord\Update.exe",
+}
+DEFAULT_GIT_PATH = r"D:\Projects"   # scanned 2 levels deep for git repos
+WHISPER_MODEL = "small"              # faster, less accurate
+WHISPER_DEVICE = "cpu"
+SILENCE_THRESHOLD = 0.01             # raise in a noisy room
+SLEEP_TIMEOUT_MINUTES = 0            # disable sleep mode
+```
+
+Apps not listed in `APPS` are found automatically from Start Menu and desktop shortcuts.
+
+## AI provider
+
+| Option | Cost | Pros | Cons |
+| :--- | :--- | :--- | :--- |
+| **Ollama** (default) | Free | Offline, private | Needs RAM/VRAM; small models are weaker in Turkish |
+| **Groq** | Free tier | Very fast, 70B models, better Turkish, no GPU load | Needs internet + API key; commands leave your PC; rate limits |
+| **LM Studio** | Free | Offline, GUI to pick models | Same hardware needs as Ollama |
+
+Switch to Groq: create a free key at [console.groq.com](https://console.groq.com/keys), then:
+
+```python
+# config_local.py
+LLM_PROVIDER = "openai"
+LLM_BASE_URL = "https://api.groq.com/openai/v1"
+LLM_API_KEY = "gsk_..."                      # or set env var JARVIS_LLM_API_KEY
+SIMPLE_MODEL = "llama-3.1-8b-instant"        # command → JSON
+COMPLEX_MODEL = "llama-3.3-70b-versatile"    # chat, summaries
+```
+
+LM Studio: start its local server, set `LLM_BASE_URL = "http://localhost:1234/v1"` and use the model names it shows.
+With Ollama, multilingual models such as `qwen2.5:3b` or `gemma3:4b` usually understand Turkish better than `llama3.2:3b`.
+
+## Example commands (Turkish)
+
+| Say / type | What happens |
+| :--- | :--- |
+| Spotify aç · Discord'u kapat | Opens / closes an app |
+| Sesi yüzde 40 yap · Sesi kıs · Sessize al | System volume |
+| Sonraki şarkı · Müziği durdur | Media keys (works with any player) |
+| YouTube'da lofi müzik ara · Python dersleri ara | Web / YouTube search |
+| Youtube'u aç · obs aç | Opens a site |
+| Masaüstüne notlar isimli txt dosyası oluştur | Creates a file |
+| rapor.pdf dosyasını aç · rapor.pdf'i özetle | Finds, opens or summarizes a file |
+| Masaüstünü düzenle | Sorts desktop files into folders (asks first) |
+| Projede değişiklik var mı · Projeyi GitHub'a yükle | Git status / add + commit + push |
+| Jarvis projesi için prompt üret | AI coding prompt, copied to clipboard |
+| Günlük özet | Today's command count + repos with changes |
+| Kamerayı aç | Starts gesture control |
+| Bilgisayarı kapat → evet · Kapatmayı iptal et | Shutdown in 60 s, cancel |
+| Dur · Yeter | Stops speaking |
+| Merhaba, bana Python'daki decorator'ları açıkla | Free chat with Mistral |
+
+Git commands use the project you name, or the project open in VS Code / Cursor.
+
+## Gestures
+
+| Gesture | Action |
+| :--- | :--- |
+| Open palm | Play / pause |
+| Thumb up / down | Volume +5 % / −5 % (repeats while held) |
+| Index finger up | Scroll up |
+| Fist (hold ~0.5 s) | `Alt+F4` (closes the active window) |
+| Two fists crossed | `Win+D` (show desktop) |
+
+Press `q` in the preview window or say "kamerayı kapat" to stop.
+
+## HUD controls
+
+| Control | Action |
+| :--- | :--- |
+| Click the ring | Sleep / wake |
+| `Esc` or ⏹ | Stop speaking |
+| `↑` / `↓` in the input | Previous commands |
+| ⚙ or right click | Sleep, copy result, clear memory, hide, quit |
+| — | Hide to tray (click the tray icon to show) |
+
+## Project structure
+
+```
+Jarvis_AI-Asistan/
+├── main.py              # App: command queue, flow, UI wiring
+├── config.py            # Settings (override in config_local.py)
+├── core/
+│   ├── brain.py         # LLM: command → JSON action
+│   ├── llm.py           # Provider layer: Ollama or OpenAI-compatible API
+│   ├── intents.py       # Rule-based fast path (no LLM)
+│   ├── router.py        # Action → module / model
+│   ├── listener.py      # Microphone + Faster-Whisper, echo/stop detection
+│   ├── tts.py           # Piper / pyttsx3, queued and interruptible
+│   ├── safety.py        # Confirmation for dangerous actions
+│   ├── memory.py        # SQLite command history
+│   └── context.py       # Active window / project detection
+├── modules/             # Apps, media, git, files, browser, terminal, gestures, chat ...
+├── ui/window.py         # PyQt6 HUD
+├── tests/               # pytest unit tests (no mic / Ollama needed)
+│   └── manual/          # Hardware checks: mic, camera, Ollama (run by hand)
+├── scripts/             # Shortcut and Task Scheduler setup
+├── assets/              # Icon
+├── docs/                # Technical documentation (PDF, Turkish)
+└── start_jarvis.bat
+```
+
+## Tests
+
+```powershell
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+Unit tests mock Ollama, audio and the camera. Hardware checks live in `tests/manual/`, for example `python -m tests.manual.check_listener_quick`.
+
+## Troubleshooting
+
+- **"Ollama'ya bağlanılamadı"**: start Ollama (`ollama serve` or the tray app). Rule-based commands still work without it.
+- **"'model' modeli yok"**: run `ollama pull <model>`.
+- **It hears nothing / hears everything**: change `SILENCE_THRESHOLD` (or `MIC_DEVICE`) in `config_local.py`. `python -m tests.manual.check_mic_diagnostic` shows your levels.
+- **Slow recognition on CPU**: use `WHISPER_MODEL = "small"` and `WHISPER_BEAM_SIZE = 1`.
+- **Camera does not start**: close other apps using the webcam. The first start needs internet once to download the hand model.
+
+## License
+
+MIT

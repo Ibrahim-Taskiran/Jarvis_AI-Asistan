@@ -1,223 +1,156 @@
 """
 core/brain.py - JARVIS LLM Beyin Modülü
-Ollama üzerinden SIMPLE ve COMPLEX modellere bağlanarak
-kullanıcı komutlarını JSON formatında analiz eder.
+Ollama üzerinden kullanıcı komutunu JSON aksiyona çevirir.
 """
 
 import json
 import logging
-import ollama
-import sys
-import os
 
-# Proje kök dizinini path'e ekle
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from config import SIMPLE_MODEL, COMPLEX_MODEL
+from core import llm
 
 logger = logging.getLogger(__name__)
 
-# ── Sistem Promptu ──────────────────────────────────────────────────────────
 SYSTEM_PROMPT = """Sen JARVIS adlı Türkçe bir masaüstü asistansın.
-Kullanıcının komutlarını analiz et ve YALNIZCA JSON döndür.
-
-Eğer komut bir uygulama açma/kapama, sistem komutu, git işlemi, tarayıcı, medya veya dosya işlemi ise JSON döndür:
+Kullanıcının komutunu analiz et ve YALNIZCA tek bir JSON nesnesi döndür:
 {"action": "<aksiyon>", "params": {<parametreler>}, "confirm": false}
 
-Eğer komut bir sohbet, soru, selamlama veya belirsiz bir şeyse MUTLAKA şunu döndür:
+Sohbet, soru, selamlama, dosya oluşturma/açma, web araması ya da belirsiz komutlarda MUTLAKA:
 {"action": "free_chat", "params": {}, "confirm": false}
 
-"confirm: true" yalnızca tehlikeli işlemlerde kullanılır (shutdown, delete, force_push).
+Mevcut aksiyonlar:
+- open_app        : Uygulama aç               → {"app": "spotify"}
+- close_app       : Uygulama kapat            → {"app": "spotify"}
+- shutdown        : Bilgisayarı kapat         → {}
+- restart         : Bilgisayarı yeniden başlat → {}
+- cancel_shutdown : Kapatmayı iptal et        → {}
+- volume_control  : Ses ayarı                 → {"action": "up|down|mute"} veya {"level": 50}
+- media_control   : Medya kontrol             → {"action": "play_pause|next|prev"}
+- git_push        : Değişiklikleri gönder     → {"repo": "proje_adı", "message": "commit mesajı"}
+- git_pull        : Değişiklikleri çek        → {"repo": "proje_adı"}
+- git_status      : Git durumu                → {"repo": "proje_adı"}
+- git_fetch       : Uzakta yeni commit var mı → {"repo": "proje_adı"}
+- run_terminal    : Terminal komutu           → {"command": "komut"}
+- open_browser    : Site / URL aç             → {"url": "youtube"}
+- organize_files  : Masaüstünü düzenle        → {}
+- summarize_file  : Dosyayı özetle            → {"path": "rapor.pdf"}
+- create_readme   : README oluştur            → {"repo": "proje_adı"}
+- generate_prompt : Proje için prompt üret    → {"repo": "proje_adı"}
+- daily_summary   : Günlük özet               → {}
+- camera_on       : Kamerayı / jest kontrolünü aç → {}
+- camera_off      : Kamerayı kapat            → {}
+- free_chat       : Sohbet / belirsiz         → {}
+
+Proje adı söylenmezse "repo" boş bırak; aktif proje kullanılır.
 
 ÖRNEKLER:
 "Merhaba nasılsın" → {"action": "free_chat", "params": {}, "confirm": false}
 "Spotify aç" → {"action": "open_app", "params": {"app": "spotify"}, "confirm": false}
-"Hava durumu" → {"action": "free_chat", "params": {}, "confirm": false}
-"Sesi kıs" → {"action": "volume_control", "params": {"direction": "down"}, "confirm": false}
-"Ne yapabilirsin?" → {"action": "free_chat", "params": {}, "confirm": false}
+"Sesi kıs" → {"action": "volume_control", "params": {"action": "down"}, "confirm": false}
+"Sesi yüzde 30 yap" → {"action": "volume_control", "params": {"level": 30}, "confirm": false}
 "Bilgisayarı kapat" → {"action": "shutdown", "params": {}, "confirm": true}
+"Projeyi GitHub'a yükle" → {"action": "git_push", "params": {"repo": ""}, "confirm": false}
+"Jarvis projesinde değişiklik var mı" → {"action": "git_status", "params": {"repo": "jarvis"}, "confirm": false}
 "Masaüstüne kalem isimli txt dosyası oluştur" → {"action": "free_chat", "params": {}, "confirm": false}
-"Masaüstündeki test.txt dosyasını aç" → {"action": "free_chat", "params": {}, "confirm": false}
-"Github Desktop aç" → {"action": "free_chat", "params": {}, "confirm": false}
+"Youtube'u aç" → {"action": "open_browser", "params": {"url": "youtube"}, "confirm": false}
 "Kamera aç" → {"action": "camera_on", "params": {}, "confirm": false}
-"Kamera kapat" → {"action": "camera_off", "params": {}, "confirm": false}
-
-Mevcut aksiyonlar:
-- open_app        : Uygulama aç           → params: {"app": "spotify"}
-- close_app       : Uygulama kapat        → params: {"app": "spotify"}
-- shutdown        : Bilgisayarı kapat     → params: {}
-- restart         : Bilgisayarı yeniden başlat → params: {}
-- volume_control  : Ses seviyesi ayarla   → params: {"level": 50} veya {"action": "mute"}
-- git_push        : Git push yap          → params: {"repo": "proje_adı", "message": "commit mesajı"}
-- git_pull        : Git pull yap          → params: {"repo": "proje_adı"}
-- git_status      : Git durumu göster     → params: {"repo": "proje_adı"}
-- git_fetch       : Git fetch yap         → params: {"repo": "proje_adı"}
-- run_terminal    : Terminal komutu çalıştır → params: {"command": "komut"}
-- open_browser    : Tarayıcıda URL aç     → params: {"url": "https://..."}
-- media_control   : Medya kontrol         → params: {"action": "play|pause|next|prev"}
-- organize_files  : Dosyaları düzenle     → params: {"path": "klasör_yolu"}
-- summarize_file  : Dosyayı özetle        → params: {"path": "dosya_yolu"}
-- create_readme   : README oluştur        → params: {"repo": "proje_adı"}
-- generate_prompt : Prompt üret           → params: {"topic": "konu"}
-- daily_summary   : Günlük özet          → params: {}
-- camera_on       : Kamerayı aç           → params: {}
-- camera_off      : Kamerayı kapat        → params: {}
-- free_chat       : Sohbet / belirsiz     → params: {}
-
-Kurallar:
-1. YALNIZCA geçerli JSON döndür, başka metin ekleme.
-2. Sohbet, selamlama, soru veya belirsiz komutlar için MUTLAKA "free_chat" aksiyonunu kullan.
-3. Tehlikeli işlemlerde (shutdown, delete, force_push) "confirm": true yap.
-4. Parametreleri Türkçe komuttan doğru şekilde çıkar.
 """
+
+FALLBACK = {"action": "free_chat", "params": {}, "confirm": False}
+
+
+class BrainError(RuntimeError):
+    """LLM sağlayıcısına ulaşılamadığında fırlatılır."""
 
 
 class Brain:
     """Ollama LLM bağlantısını yöneten JARVIS beyin modülü."""
 
-    def __init__(self, use_complex: bool = False):
-        """
-        Brain başlatıcı.
+    DANGEROUS_ACTIONS = {"shutdown", "restart", "force_push", "delete", "run_terminal"}
+    MAX_HISTORY = 6
 
-        Args:
-            use_complex: True ise COMPLEX_MODEL, False ise SIMPLE_MODEL kullanılır.
-        """
+    def __init__(self, use_complex: bool = False):
         self.model = COMPLEX_MODEL if use_complex else SIMPLE_MODEL
         self.conversation_history: list[dict] = []
         logger.info(f"Brain başlatıldı → Model: {self.model}")
 
-    def _build_messages(self, user_input: str) -> list[dict]:
-        """Sistem promptu ve kullanıcı mesajını birleştirerek mesaj listesi oluşturur."""
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            *self.conversation_history,
-            {"role": "user", "content": user_input},
-        ]
+    def warm_up(self) -> bool:
+        """Modeli belleğe yükler; ilk komut beklemesini ortadan kaldırır."""
+        return llm.warm_up(self.model)
+
+    def _build_messages(self, user_input: str, context: dict | None = None) -> list[dict]:
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        if context and context.get("active_project"):
+            messages.append({"role": "system",
+                             "content": f"Bağlam: aktif proje = {context['active_project']}"})
+        messages += self.conversation_history
+        messages.append({"role": "user", "content": user_input})
         return messages
 
-    def _extract_json(self, raw_response: str) -> dict | None:
-        """
-        LLM yanıtından JSON objesini çıkarır.
-        Bazen model JSON'u markdown bloğu içinde döndürür, bunu da handle eder.
-        """
+    @staticmethod
+    def _extract_json(raw_response: str) -> dict | None:
+        """LLM yanıtından JSON nesnesini çıkarır (markdown bloğu da olabilir)."""
         text = raw_response.strip()
-
-        # Markdown kod bloğu varsa temizle
         if text.startswith("```"):
-            lines = text.split("\n")
-            # İlk ve son satırı (``` işaretlerini) kaldır
-            lines = [l for l in lines if not l.strip().startswith("```")]
-            text = "\n".join(lines).strip()
-
-        # JSON parse et
+            text = "\n".join(l for l in text.split("\n") if not l.strip().startswith("```")).strip()
         try:
-            return json.loads(text)
+            data = json.loads(text)
+            return data if isinstance(data, dict) else None
         except json.JSONDecodeError:
-            # JSON bloğunu bulmaya çalış
-            start = text.find("{")
-            end = text.rfind("}") + 1
+            start, end = text.find("{"), text.rfind("}") + 1
             if start != -1 and end > start:
                 try:
-                    return json.loads(text[start:end])
+                    data = json.loads(text[start:end])
+                    return data if isinstance(data, dict) else None
                 except json.JSONDecodeError:
                     pass
-
         logger.warning(f"JSON parse edilemedi: {text[:200]}")
         return None
 
-    # Tehlikeli aksiyonlar — bunlarda confirm her zaman True olmalı
-    DANGEROUS_ACTIONS = {"shutdown", "restart", "force_push", "delete"}
-
     def _normalize_response(self, parsed: dict) -> dict:
-        """
-        LLM yanıtındaki eksik alanları varsayılan değerlerle tamamlar.
-        Tehlikeli aksiyonlarda confirm=True olmasını garanti eder.
-        """
-        # Eksik alanları doldur
-        if "params" not in parsed:
+        if not isinstance(parsed.get("action"), str) or not parsed["action"]:
+            parsed["action"] = "free_chat"
+        if not isinstance(parsed.get("params"), dict):
             parsed["params"] = {}
-        if "confirm" not in parsed:
-            parsed["confirm"] = False
-
-        # Tehlikeli aksiyonlarda confirm'i zorla True yap
-        action = parsed.get("action", "")
-        if action in self.DANGEROUS_ACTIONS:
+        parsed.setdefault("confirm", False)
+        if parsed["action"] in self.DANGEROUS_ACTIONS:
             parsed["confirm"] = True
-
         return parsed
 
-    def think(self, user_input: str, context=None) -> dict | None:
+    def think(self, user_input: str, context: dict | None = None) -> dict:
         """
-        Kullanıcı komutunu Ollama'ya gönderir ve JSON yanıt döndürür.
-
-        Args:
-            user_input: Kullanıcının sesli/yazılı komutu.
-
-        Returns:
-            Parsed JSON dict veya None (hata durumunda).
+        Komutu aksiyona çevirir. Model geçersiz yanıt verirse free_chat döner.
+        LLM'e ulaşılamazsa BrainError fırlatır.
         """
         try:
-            messages = self._build_messages(user_input)
-
-            response = ollama.chat(
-                model=self.model,
-                messages=messages,
-                options={
-                    "temperature": 0.1,     # Düşük sıcaklık → tutarlı JSON
-                    "num_predict": 256,      # Kısa yanıt yeterli
-                },
-            )
-
-            raw_content = response["message"]["content"]
-            logger.debug(f"Ham LLM yanıtı: {raw_content}")
-
-            # Ollama yanıtı zaten dict olabilir, kontrol et
-            if isinstance(raw_content, dict):
-                parsed = raw_content
-            elif isinstance(raw_content, str):
-                parsed = self._extract_json(raw_content)
-            else:
-                parsed = self._extract_json(str(raw_content))
-
-            if parsed:
-                parsed = self._normalize_response(parsed)
-
-                # Başarılı yanıtı konuşma geçmişine ekle
-                self.conversation_history.append(
-                    {"role": "user", "content": user_input}
-                )
-                self.conversation_history.append(
-                    {"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)}
-                )
-
-                # Geçmişi son 10 mesajla sınırla (bellek tasarrufu)
-                if len(self.conversation_history) > 10:
-                    self.conversation_history = self.conversation_history[-10:]
-
-            return parsed
-
-        except ollama.ResponseError as e:
-            logger.error(f"Ollama yanıt hatası: {e}")
-            return None
-        except Exception as e:
+            raw = llm.chat(self.model, self._build_messages(user_input, context),
+                           json_mode=True, temperature=0.1, max_tokens=128)
+        except llm.LLMConnectionError as e:
+            raise BrainError(str(e)) from e
+        except llm.LLMError as e:
             logger.error(f"Brain.think() hatası: {e}")
-            return None
+            return dict(FALLBACK)
+
+        parsed = self._extract_json(str(raw))
+        if not parsed:
+            return dict(FALLBACK)
+
+        parsed = self._normalize_response(parsed)
+        self.conversation_history += [
+            {"role": "user", "content": user_input},
+            {"role": "assistant", "content": json.dumps(parsed, ensure_ascii=False)},
+        ]
+        self.conversation_history = self.conversation_history[-self.MAX_HISTORY:]
+        return parsed
 
     def switch_model(self, use_complex: bool):
-        """Model değiştir (basit ↔ karmaşık)."""
-        old_model = self.model
+        old = self.model
         self.model = COMPLEX_MODEL if use_complex else SIMPLE_MODEL
-        logger.info(f"Model değiştirildi: {old_model} → {self.model}")
+        logger.info(f"Model değiştirildi: {old} → {self.model}")
 
     def clear_history(self):
-        """Konuşma geçmişini temizle."""
         self.conversation_history.clear()
-        logger.info("Konuşma geçmişi temizlendi.")
 
     def get_status(self) -> dict:
-        """Brain durumunu döndür."""
-        return {
-            "model": self.model,
-            "history_length": len(self.conversation_history),
-            "simple_model": SIMPLE_MODEL,
-            "complex_model": COMPLEX_MODEL,
-        }
+        return {"model": self.model, "history_length": len(self.conversation_history),
+                "simple_model": SIMPLE_MODEL, "complex_model": COMPLEX_MODEL}

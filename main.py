@@ -1,504 +1,416 @@
 """
 main.py - JARVIS Ana Başlatıcı
-Tüm çekirdek ve modülleri birbirine bağlayan, arayüzü başlatan giriş noktası.
+Çekirdek ve modülleri birbirine bağlar, arayüzü başlatır.
+
+Akış:  mikrofon / yazı → komut kuyruğu → (hızlı kural | Ollama) → modül → sonuç → arayüz + ses
+Tüm komutlar tek bir işçi thread'inde sırayla çalışır; arayüz hiçbir zaman donmaz.
 """
 
-import sys
-import json
-import time
-import threading
-import logging
 import os
+import sys
+import time
+import queue
+import logging
+import threading
+import subprocess
+from logging.handlers import TimedRotatingFileHandler
 
 from PyQt6.QtWidgets import QApplication
-from PyQt6.QtCore import QTimer, pyqtSignal, QObject, QPoint
+from PyQt6.QtCore import QTimer, pyqtSignal, QObject, QPoint, QLockFile
 
-# Konfigürasyon
-from config import SLEEP_TIMEOUT_MINUTES, TEXT_MODE
-
-# Çekirdek (Core)
-from core.listener import Listener
-from core.brain import Brain
-from core import router
-from core.memory import MemoryManager
+from config import (SLEEP_TIMEOUT_MINUTES, TEXT_MODE, LOG_DIR, LOG_RETENTION_DAYS, DATA_DIR,
+                    CONFIRM_TIMEOUT_SECONDS, WAKE_WORDS)
+from core import llm, router
+from core.brain import Brain, BrainError
 from core.context import ContextManager
+from core.intents import quick_match
+from core.memory import MemoryManager
+from core.safety import SafetyGuard, is_no
 from core.tts import TTS
-from core.safety import SafetyGuard
-
-# Modüller (Modules)
-from modules.app_manager import AppManager
-from modules.git_manager import GitManager
-from modules.terminal_manager import TerminalManager
-from modules.file_manager import FileManager
-from modules.browser_manager import BrowserManager
-from modules.media_manager import MediaManager
-from modules.daily_summary import DailySummary
-from modules.prompt_generator import PromptGenerator
 from modules import free_chat
+from modules.app_manager import AppManager
+from modules.browser_manager import BrowserManager
+from modules.daily_summary import DailySummary
+from modules.file_manager import FileManager
 from modules.gesture_manager import GestureManager
-
-# Arayüz (UI)
+from modules.git_manager import GitManager, resolve_repo
+from modules.media_manager import MediaManager, SystemVolume
+from modules.prompt_generator import PromptGenerator
+from modules.terminal_manager import TerminalManager
 from ui.window import JarvisWindow
 
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("jarvis")
+
+
+def setup_logging():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    file_handler = TimedRotatingFileHandler(LOG_DIR / "jarvis.log", when="midnight",
+                                            backupCount=LOG_RETENTION_DAYS, encoding="utf-8")
+    file_handler.setFormatter(fmt)
+    console = logging.StreamHandler()
+    console.setFormatter(fmt)
+    logging.basicConfig(level=logging.INFO, handlers=[console, file_handler])
+    for noisy in ("httpx", "faster_whisper", "comtypes", "git"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
 
 class JarvisApp(QObject):
-    """JARVIS uygulamasının iş mantığını ve arayüz entegrasyonunu yönetir."""
-    
-    # Thread'ler arası arayüzü güvenle güncellemek için PyQt Sinyalleri
+    """JARVIS iş mantığı ve arayüz bağlantısı."""
+
+    # Thread'lerden arayüzü güvenle güncellemek için sinyaller
     sig_status = pyqtSignal(str)
     sig_command = pyqtSignal(str)
     sig_result = pyqtSignal(str, bool)
     sig_model_info = pyqtSignal(str, float)
     sig_camera_state = pyqtSignal(bool)
+    sig_mic_state = pyqtSignal(bool)
+    sig_clipboard = pyqtSignal(str)
 
     def __init__(self, window: JarvisWindow):
         super().__init__()
         self.window = window
-        
-        # Sinyalleri arayüz metotlarına bağla
-        self.sig_status.connect(self.window.set_status)
-        self.sig_command.connect(self.window.set_last_command)
-        self.sig_result.connect(self.window.set_result)
-        self.sig_model_info.connect(self.window.set_model_info)
-        self.sig_camera_state.connect(self.update_camera_ui)
+        w = window
+        self.sig_status.connect(w.set_status)
+        self.sig_command.connect(w.set_last_command)
+        self.sig_result.connect(w.set_result)
+        self.sig_model_info.connect(w.set_model_info)
+        self.sig_camera_state.connect(w.set_camera_state)
+        self.sig_mic_state.connect(w.set_mic_state)
+        self.sig_clipboard.connect(w.set_clipboard)
 
-        # Arayüz Etkileşimlerini Bağla
-        self.window.input_command.returnPressed.connect(self.handle_text_submit)
-        self.window.btn_send.clicked.connect(self.handle_text_submit)
-        self.window.btn_mic.clicked.connect(self.handle_mic_toggle)
-        self.window.btn_camera.clicked.connect(self.handle_camera_toggle)
-        self.window.btn_stop.clicked.connect(self.handle_stop_playback)
-        self.window.btn_settings.clicked.connect(self.handle_settings_click)
-        self.window.sig_sleep_requested.connect(self.trigger_sleep_mode)
-        self.window.sig_clear_mem_requested.connect(self.clear_memory)
+        w.input_command.returnPressed.connect(self.handle_text_submit)
+        w.btn_send.clicked.connect(self.handle_text_submit)
+        w.btn_mic.clicked.connect(self.handle_mic_toggle)
+        w.btn_camera.clicked.connect(self.handle_camera_toggle)
+        w.btn_stop.clicked.connect(self.handle_stop_playback)
+        w.sig_stop_requested.connect(self.handle_stop_playback)
+        w.btn_settings.clicked.connect(self.handle_settings_click)
+        w.sig_sleep_requested.connect(self.toggle_sleep)
+        w.sig_clear_mem_requested.connect(self.clear_memory)
 
-        # Modüllerin başlatılması
-        logger.info("Çekirdek sistemler yükleniyor...")
+        # Hafif modüller hemen; ağır olanlar (Whisper, Ollama ısıtma) startup thread'inde
         self.memory = MemoryManager()
         self.context = ContextManager(self.memory)
         self.tts = TTS()
-        self.safety = SafetyGuard()
-        
-        # Hata fırlatabilecek bağımlılıklar
-        self.listener = Listener()
+        self.safety = SafetyGuard(timeout=CONFIRM_TIMEOUT_SECONDS)
         self.brain = Brain()
-        
-        logger.info("Eylem modülleri yükleniyor...")
+        self.listener = None
+        volume = SystemVolume()
         self.app_manager = AppManager()
         self.terminal_manager = TerminalManager()
         self.file_manager = FileManager()
         self.browser_manager = BrowserManager()
-        self.media_manager = MediaManager()
+        self.media_manager = MediaManager(volume)
         self.daily_summary = DailySummary(self.memory)
         self.prompt_generator = PromptGenerator()
-        self.gesture_manager = GestureManager()
+        self.gesture_manager = GestureManager(on_state_change=self.sig_camera_state.emit, volume=volume)
 
-        # Uyku modu zamanlayıcısı
+        self.sleeping = False
         self.last_command_time = time.time()
+        self._queue: queue.Queue = queue.Queue()
+        threading.Thread(target=self._worker, name="commands", daemon=True).start()
+
         self.sleep_timer = QTimer()
         self.sleep_timer.timeout.connect(self.check_sleep_mode)
-        self.sleep_timer.start(60000) # Her 1 dakikada bir kontrol et
+        self.sleep_timer.start(30_000)
 
+        self.handlers = {
+            "open_app": lambda p, c: self.app_manager.open_app(p.get("app", "")),
+            "close_app": lambda p, c: self.app_manager.close_app(p.get("app", "")),
+            "shutdown": lambda p, c: self._system(["shutdown", "/s", "/t", "60"],
+                                                  "Bilgisayar 60 saniye içinde kapanacak. İptal için 'kapatmayı iptal et' de."),
+            "restart": lambda p, c: self._system(["shutdown", "/r", "/t", "60"],
+                                                 "Bilgisayar 60 saniye içinde yeniden başlayacak."),
+            "cancel_shutdown": lambda p, c: self._system(["shutdown", "/a"], "Kapatma iptal edildi."),
+            "volume_control": lambda p, c: self.media_manager.media_control(p.get("action", ""), p),
+            "media_control": lambda p, c: self.media_manager.media_control(p.get("action", ""), p),
+            "git_push": lambda p, c: self._git(p, c).git_push(
+                p.get("message"), self.prompt_generator.generate_commit_message),
+            "git_pull": lambda p, c: self._git(p, c).git_pull(),
+            "git_status": lambda p, c: self._git(p, c).git_status(),
+            "git_fetch": lambda p, c: self._git(p, c).git_fetch(),
+            "run_terminal": lambda p, c: self.terminal_manager.run_command(p.get("command", "")),
+            "open_browser": lambda p, c: self.browser_manager.open(p.get("url") or p.get("site") or ""),
+            "organize_files": lambda p, c: self.file_manager.organize_desktop(),
+            "summarize_file": lambda p, c: self.file_manager.summarize_file(p.get("path") or p.get("file", "")),
+            "create_readme": lambda p, c: self.file_manager.create_readme(self._repo_path(p, c)),
+            "generate_prompt": lambda p, c: self.prompt_generator.generate_project_prompt(self._repo_path(p, c)),
+            "daily_summary": lambda p, c: {"success": True, "message": self.daily_summary.generate_summary()},
+            "camera_on": lambda p, c: self.gesture_manager.start(),
+            "camera_off": lambda p, c: self.gesture_manager.stop(),
+        }
+
+    # ── Başlangıç ────────────────────────────────────────────────────────────
     def startup_sequence(self):
-        """Asistanın başlangıç rutini (Ayrı thread'de UI bloklanmadan çalışır)."""
-        try:
-            self.sig_status.emit("Başlatılıyor...")
-            self.tts.speak("JARVIS başlatılıyor.")
-            
-            # Günlük özet (devre dışı)
-            # self.daily_summary.speak_summary(self.tts)
-            
-            # Dinleme modunu başlat
-            self.sig_status.emit("Dinleniyor...")
-            if TEXT_MODE:
-                self._start_text_input_loop()
-            else:
-                self.listener.start_listening(self.on_command, tts=self.tts)
-        except Exception as e:
-            logger.error(f"Başlatma rutini hatası: {e}")
-            self.sig_status.emit("Hata")
-            self.sig_result.emit(f"Başlatma hatası: {e}", False)
+        """Ağır yüklemeleri arayüzü kilitlemeden yapar."""
+        self.sig_status.emit("Yükleniyor...")
+        warnings = []
+        if not self.brain.warm_up():
+            warnings.append(f"{llm.provider_name()}'ye ulaşılamadı. Basit komutlar yine çalışır. "
+                            "(Ollama: 'ollama serve' çalışıyor mu? API: anahtar / internet?)")
+
+        if TEXT_MODE:
+            self._start_text_input_loop()
+        else:
+            try:
+                from core.listener import Listener
+                self.listener = Listener()
+                self.listener.start_listening(self.on_voice, on_stop_word=self.tts.stop)
+            except Exception as e:
+                logger.error(f"Ses tanıma başlatılamadı: {e}")
+                warnings.append(f"Mikrofon/Whisper başlatılamadı ({e}). Yazılı komut kullanabilirsin.")
+                self.listener = None
+        self.sig_mic_state.emit(self.listener is not None)
+
+        if warnings:
+            self.sig_result.emit("\n".join(warnings), False)
+        else:
+            self.sig_result.emit("Hazır. Konuş ya da yaz.", True)
+        self.sig_status.emit(self._idle_status())
+        self.tts.speak_async("JARVIS hazır.")
 
     def _start_text_input_loop(self):
-        """Konsol üzerinden metin girişi ile komut alma döngüsü (TEXT_MODE için)."""
-        def _text_loop():
-            logger.info("TEXT_MODE aktif: Konsol metin girişi bekleniyor...")
-            print("\n" + "=" * 50)
-            print("  JARVIS - Metin Giriş Modu")
-            print("  Çıkmak için 'çık' veya 'exit' yazın.")
-            print("=" * 50 + "\n")
+        def _loop():
+            print("\n" + "=" * 50 + "\n  JARVIS - Metin Giriş Modu ('çık' ile kapat)\n" + "=" * 50 + "\n")
             while True:
                 try:
                     text = input("Komut: ").strip()
-                    if not text:
-                        continue
-                    if text.lower() in ("çık", "exit", "quit", "q"):
-                        print("JARVIS kapatılıyor...")
-                        logger.info("TEXT_MODE: Kullanıcı çıkış yaptı.")
-                        os._exit(0)
-                    self.on_command(text)
                 except (EOFError, KeyboardInterrupt):
-                    print("\nJARVIS kapatılıyor...")
                     os._exit(0)
+                if text.lower() in ("çık", "exit", "quit", "q"):
+                    os._exit(0)
+                if text:
+                    self.enqueue(text, "text")
+        threading.Thread(target=_loop, daemon=True).start()
 
-        threading.Thread(target=_text_loop, daemon=True).start()
+    # ── Durum yardımcıları ───────────────────────────────────────────────────
+    def _idle_status(self) -> str:
+        if self.sleeping:
+            return "Uykuda"
+        if self.listener is None or self.listener.is_paused:
+            return "Mikrofon kapalı"
+        return "Dinleniyor..."
 
     def check_sleep_mode(self):
-        """Belirlenen süre boyunca komut gelmezse uyku moduna geçer."""
-        if self.listener.is_paused:
+        if self.sleeping or SLEEP_TIMEOUT_MINUTES <= 0:
             return
-            
-        elapsed = time.time() - self.last_command_time
-        if elapsed > (SLEEP_TIMEOUT_MINUTES * 60):
-            logger.info("Uyku moduna geçiliyor...")
-            self.listener.pause()
-            self.sig_status.emit("Uyku Modunda")
-            self.tts.speak("Uzun süre işlem yapılmadı. Uyku moduna geçiyorum.")
+        if time.time() - self.last_command_time > SLEEP_TIMEOUT_MINUTES * 60:
+            self.set_sleeping(True, announce="Uzun süredir komut gelmedi. Uyku moduna geçiyorum. "
+                                             "Uyandırmak için Jarvis de.")
 
-    def execute_action(self, action: str, params: dict) -> dict:
-        """JSON ile tespit edilen eylemi doğru modüle yönlendirir."""
-        app = params.get("app", "")
-        repo = params.get("repo", "")
-        cmd = params.get("command", "")
-        url = params.get("url", "")
-        path = params.get("path", "")
-        media_act = params.get("action", "")
+    def set_sleeping(self, value: bool, announce: str | None = None):
+        self.sleeping = value
+        if not value:
+            self.last_command_time = time.time()
+        self.sig_status.emit(self._idle_status())
+        if announce:
+            self.tts.speak_async(announce)
 
-        # Uygulama Yöneticisi
-        if action == "open_app": return self.app_manager.open_app(app)
-        if action == "close_app": return self.app_manager.close_app(app)
-        
-        # Sistem
-        if action == "shutdown":
-            os.system("shutdown /s /t 60")
-            return {"success": True, "message": "Bilgisayar 60 saniye içinde kapatılacak."}
-        if action == "restart":
-            os.system("shutdown /r /t 60")
-            return {"success": True, "message": "Bilgisayar 60 saniye içinde yeniden başlatılacak."}
-            
-        # Git Yöneticisi
-        if action == "git_push": return GitManager(repo).git_push(params.get("message"))
-        if action == "git_pull": return GitManager(repo).git_pull()
-        if action == "git_status": return GitManager(repo).git_status()
-        if action == "git_fetch": return GitManager(repo).git_fetch()
-        
-        # Terminal Yöneticisi
-        if action == "run_terminal": return self.terminal_manager.run_command(cmd)
-        
-        # Tarayıcı Yöneticisi
-        if action == "open_browser":
-            if "http" in url or "." in url:
-                return self.browser_manager.open_url(url)
-            else:
-                return self.browser_manager.open_site(url)
-                
-        # Medya Yöneticisi
-        if action == "media_control": return self.media_manager.media_control(media_act)
-        if action == "volume_control": return self.media_manager.media_control(media_act or "ses")
-        
-        # Dosya Yöneticisi
-        if action == "organize_files": return self.file_manager.organize_desktop()
-        if action == "summarize_file": return self.file_manager.summarize_file(path)
-        if action == "create_readme": return self.file_manager.create_readme(repo)
-        
-        # Prompt / Günlük Özet
-        if action == "generate_prompt": return self.prompt_generator.generate_project_prompt(path or repo)
-        if action == "daily_summary":
-            return {"success": True, "message": self.daily_summary.generate_summary()}
-            
-        # Jest / Kamera Yöneticisi
-        if action == "camera_on":
-            res = self.gesture_manager.start()
-            if res.get("success"):
-                self.sig_camera_state.emit(True)
-            return res
-        if action == "camera_off":
-            res = self.gesture_manager.stop()
-            if res.get("success"):
-                self.sig_camera_state.emit(False)
-            return res
+    # ── Komut girişi ─────────────────────────────────────────────────────────
+    def enqueue(self, text: str, source: str):
+        self._queue.put((text, source))
 
-        return {"success": False, "message": f"Desteklenmeyen eylem: {action}"}
+    def on_voice(self, text: str):
+        """Listener thread'inden çağrılır; hızlı döner."""
+        from core.listener import is_echo
+        if self.tts.is_speaking:
+            if is_echo(text, self.tts.current_text):
+                logger.debug(f"Yankı yok sayıldı: '{text}'")
+                return
+            self.tts.stop()  # kullanıcı araya girdi
+        self.enqueue(text, "voice")
 
-    def on_command(self, text: str):
-        """Kullanıcının söylediği her cümlede tetiklenir."""
-        if not text.strip():
+    def _worker(self):
+        while True:
+            text, source = self._queue.get()
+            try:
+                self.process_command(text, source)
+            except Exception as e:
+                logger.exception(f"Komut işlenemedi: {e}")
+                self._report({"success": False, "message": "Komutu işlerken bir sorun oluştu."})
+            finally:
+                self.sig_status.emit(self._idle_status())
+
+    # ── Ana akış ─────────────────────────────────────────────────────────────
+    def process_command(self, text: str, source: str = "text"):
+        text = text.strip()
+        if not text:
             return
-            
+
+        if self.sleeping:
+            if source == "voice" and not any(w in text.lower() for w in WAKE_WORDS):
+                return  # uykudayken yalnız uyandırma kelimesi dinlenir
+            self.set_sleeping(False)
+            if source == "voice" and len(text.split()) <= 2:
+                self.sig_command.emit(text)
+                self._report({"success": True, "message": "Sizi dinliyorum."})
+                return
         self.last_command_time = time.time()
-        
-        # Uyku modundan uyandırma kontrolü
-        if self.listener.is_paused:
-            if "jarvis" in text.lower() or "uyan" in text.lower():
-                self.listener.resume()
-                self.sig_status.emit("Dinleniyor...")
-                self.tts.speak("Sizi dinliyorum.")
+        self.sig_command.emit(text)
+        self.sig_status.emit("İşleniyor...")
+        start = time.time()
+
+        # 1) Bekleyen tehlikeli işlem varsa bu cevap onu onaylar ya da iptal eder
+        state, pending = self.safety.resolve(text)
+        if state == "confirmed":
+            result = self.execute_action(pending.action, pending.params)
+            self._finish(pending.raw_text, pending.action, pending.params, result, "onay", start)
+            return
+        if state == "cancelled" and (is_no(text) or len(text.split()) <= 2):
+            self._report({"success": True, "message": "İşlem iptal edildi."})
             return
 
-        self.sig_status.emit("İşleniyor...")
-        self.sig_command.emit(text)
-        
-        try:
-            start_time = time.time()
-            ctx = self.context.get_context_summary()
-            
-            # Brain (Ollama) üzerinden komutu anlamlandır
-            response = self.brain.think(text, context=ctx)
-            
-            # Ollama yanıtı zaten dict olabilir, kontrol et
-            if isinstance(response, dict):
-                parsed = response
-            elif isinstance(response, str):
-                parsed = json.loads(response)
-            else:
-                parsed = json.loads(str(response))
-            
-            action = parsed.get("action", "unknown")
-            params = parsed.get("params", {})
-            
-            # Router üzerinden hangi LLM modelinin seçildiğini al
-            route_info = router.route(action)
-            model_used = route_info.get("model", "unknown")
-            module_name = route_info.get("module", "unknown")
-            
-            # free_chat modülüne yönlendirilmişse ham metni gönder
-            if module_name == "free_chat":
-                logger.info(f"Free chat modülüne yönlendiriliyor: '{text}'")
-                result_dict = free_chat.execute(text)
-            else:
-                # Tehlikeli işlemse onay sor
-                if self.safety.requires_confirm(action):
-                    self.sig_status.emit("Onay Bekleniyor...")
-                    if not self.safety.ask_confirm(action, self.tts, self.listener):
-                        raise Exception("İşlem kullanıcı tarafından reddedildi veya zaman aşımına uğradı.")
-                
-                # Komutu modülde çalıştır
-                result_dict = self.execute_action(action, params)
-            resp_time = time.time() - start_time
-            
-            self.sig_model_info.emit(model_used, resp_time)
-            
-            # Hafızaya logla
-            self.memory.save_command(
-                raw_text=text,
-                action=action,
-                params=params,
-                result=result_dict.get("message", ""),
-                model_used=model_used,
-                response_time=resp_time
-            )
-            
-            # Sonucu UI'a yansıt ve sesli oku
-            if result_dict.get("success"):
-                self.sig_result.emit(result_dict.get("message", "Tamamlandı."), True)
-                self.sig_status.emit("Konuşuyor...")
-                self.tts.speak(result_dict.get("message", "İşlem tamamlandı."))
-            else:
-                self.sig_result.emit(result_dict.get("message", "Hata oluştu."), False)
-                self.sig_status.emit("Konuşuyor...")
-                self.tts.speak(result_dict.get("message", "İşlem sırasında hata oluştu."))
-                
-        except Exception as e:
-            logger.error(f"Komut akışı hatası: {e}")
-            self.sig_result.emit(str(e), False)
-            self.sig_status.emit("Konuşuyor...")
-            self.tts.speak("Üzgünüm, komutu işlerken bir sorun oluştu.")
-            
-        finally:
-            if not self.listener.is_paused:
-                self.sig_status.emit("Dinleniyor...")
-            else:
-                self.sig_status.emit("Uykuda")
+        # 2) Hızlı kural → 3) Ollama
+        ctx = self.context.get_context_summary()
+        parsed = quick_match(text)
+        model_label = "kural"
+        if parsed is None:
+            try:
+                parsed = self.brain.think(text, context=ctx)
+                model_label = self.brain.model
+            except BrainError as e:
+                result = free_chat.execute(text) if free_chat.is_search(text) or free_chat.is_open(text) else {
+                    "success": False, "message": str(e)}
+                self._finish(text, "free_chat", {}, result, "çevrimdışı", start)
+                return
 
+        action, params = parsed.get("action", "free_chat"), parsed.get("params", {}) or {}
+        route = router.route(action)
+
+        if route["module"] == "free_chat":
+            if not (free_chat.is_search(text) or free_chat.is_open(text)):
+                model_label = route["model_name"]  # sohbet büyük modelle yapılır
+            result = free_chat.execute(text)
+        elif self.safety.requires_confirm(action):
+            self.sig_status.emit("Onay Bekleniyor...")
+            question = self.safety.request(action, params, text)
+            self._report({"success": True, "message": question})
+            return
+        else:
+            result = self.execute_action(action, params, ctx)
+        self._finish(text, action, params, result, model_label, start)
+
+    def execute_action(self, action: str, params: dict, ctx: dict | None = None) -> dict:
+        handler = self.handlers.get(action)
+        if not handler:
+            return {"success": False, "message": f"Desteklenmeyen eylem: {action}"}
+        ctx = ctx or self.context.get_context_summary()
+        try:
+            return handler(params, ctx) or {"success": True, "message": "Tamamlandı."}
+        except Exception as e:
+            logger.exception(f"{action} hatası: {e}")
+            return {"success": False, "message": f"İşlem başarısız: {e}"}
+
+    def _finish(self, text, action, params, result, model_label, start):
+        elapsed = time.time() - start
+        self.sig_model_info.emit(model_label, elapsed)
+        self.memory.save_command(raw_text=text, action=action, params=params,
+                                 result=str(result.get("message", "")), model_used=model_label,
+                                 response_time=elapsed)
+        self._report(result)
+
+    def _report(self, result: dict):
+        """Sonucu arayüze yazar, gerekirse panoya kopyalar ve sesli okur."""
+        ok = bool(result.get("success"))
+        message = result.get("message") or ("Tamamlandı." if ok else "Hata oluştu.")
+        self.sig_result.emit(result.get("display") or message, ok)
+        if result.get("clipboard"):
+            self.sig_clipboard.emit(result["clipboard"])
+        self.sig_status.emit("Konuşuyor...")
+        self.tts.speak(message)
+
+    # ── Yardımcılar ──────────────────────────────────────────────────────────
+    @staticmethod
+    def _system(cmd: list[str], message: str) -> dict:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        if r.returncode != 0:
+            return {"success": False, "message": (r.stderr or r.stdout or "Komut başarısız.").strip()}
+        return {"success": True, "message": message}
+
+    @staticmethod
+    def _repo_path(params: dict, ctx: dict) -> str:
+        return resolve_repo(params.get("repo") or params.get("path"), ctx.get("active_project"))
+
+    def _git(self, params: dict, ctx: dict) -> GitManager:
+        return GitManager(self._repo_path(params, ctx))
+
+    # ── Arayüz olayları ──────────────────────────────────────────────────────
     def handle_text_submit(self):
-        """Kullanıcının metin olarak girdiği komutu kuyruğa ekler ve arka planda çalıştırır."""
         text = self.window.input_command.text().strip()
         if not text:
             return
+        self.window.input_command.remember(text)
         self.window.input_command.clear()
-        
-        # UI kilitlenmesini önlemek için arka planda çalıştır
-        threading.Thread(target=self.on_command, args=(text,), daemon=True).start()
+        self.enqueue(text, "text")
 
     def handle_mic_toggle(self):
-        """Mikrofonu arayüz üzerinden kapatıp açar ve stilini günceller."""
+        if self.listener is None:
+            self.sig_result.emit("Mikrofon kullanılamıyor (Whisper yüklenemedi ya da TEXT_MODE açık).", False)
+            return
         if self.listener.is_paused:
             self.listener.resume()
-            self.sig_status.emit("Dinleniyor...")
-            self.window.btn_mic.setText("🎙️ Mikrofon açık")
-            self.window.btn_mic.setStyleSheet(
-                "QPushButton {"
-                "    background-color: #0f1917;"
-                "    border: 1px solid #133c30;"
-                "    border-radius: 8px;"
-                "    color: #00ff88;"
-                "    font-size: 11px;"
-                "    font-weight: bold;"
-                "    min-height: 34px;"
-                "    padding: 0 15px;"
-                "}"
-                "QPushButton:hover {"
-                "    background-color: #132e26;"
-                "    border: 1px solid #00ff88;"
-                "}"
-            )
         else:
             self.listener.pause()
-            self.sig_status.emit("Uykuda")
-            self.window.btn_mic.setText("🎙️ Mikrofon kapalı")
-            self.window.btn_mic.setStyleSheet(
-                "QPushButton {"
-                "    background-color: #12151c;"
-                "    border: 1px solid #202633;"
-                "    border-radius: 8px;"
-                "    color: #5c6b73;"
-                "    font-size: 11px;"
-                "    font-weight: bold;"
-                "    min-height: 34px;"
-                "    padding: 0 15px;"
-                "}"
-                "QPushButton:hover {"
-                "    border: 1px solid #5c6b73;"
-                "}"
-            )
+        self.sig_mic_state.emit(not self.listener.is_paused)
+        self.sig_status.emit(self._idle_status())
 
     def handle_camera_toggle(self):
-        """Kamerayı arayüz üzerinden kapatıp açar."""
-        if self.gesture_manager.is_running:
-            self.gesture_manager.stop()
-            self.sig_camera_state.emit(False)
-            self.sig_result.emit("Kamera kapatıldı.", True)
-            self.tts.speak_async("Kamera kapatıldı.")
-        else:
-            self.gesture_manager.start()
-            self.sig_camera_state.emit(True)
-            self.sig_result.emit("Kamera açıldı.", True)
-            self.tts.speak_async("Kamera açıldı.")
-
-    def update_camera_ui(self, active: bool):
-        """Kamera butonunun stilini thread-safe şekilde günceller."""
-        if active:
-            self.window.btn_camera.setText("📷 Kamera açık")
-            self.window.btn_camera.setStyleSheet(
-                "QPushButton {"
-                "    background-color: #0f1917;"
-                "    border: 1px solid #133c30;"
-                "    border-radius: 8px;"
-                "    color: #00ff88;"
-                "    font-size: 11px;"
-                "    font-weight: bold;"
-                "    min-height: 34px;"
-                "    padding: 0 15px;"
-                "}"
-                "QPushButton:hover {"
-                "    background-color: #132e26;"
-                "    border: 1px solid #00ff88;"
-                "}"
-            )
-        else:
-            self.window.btn_camera.setText("📷 Kamera kapalı")
-            self.window.btn_camera.setStyleSheet(
-                "QPushButton {"
-                "    background-color: #1a1114;"
-                "    border: 1px solid #3c131a;"
-                "    border-radius: 8px;"
-                "    color: #ff3333;"
-                "    font-size: 11px;"
-                "    font-weight: bold;"
-                "    min-height: 34px;"
-                "    padding: 0 15px;"
-                "}"
-                "QPushButton:hover {"
-                "    background-color: #2e1318;"
-                "    border: 1px solid #ff3333;"
-                "}"
-            )
+        res = self.gesture_manager.stop() if self.gesture_manager.is_running else self.gesture_manager.start()
+        self.sig_result.emit(res["message"], res["success"])
 
     def handle_stop_playback(self):
-        """Çalınan sesi veya çalışan okuma işlemini hemen durdurur."""
         self.tts.stop()
-        if self.listener.is_paused:
-            self.sig_status.emit("Uykuda")
-        else:
-            self.sig_status.emit("Dinleniyor...")
+        self.sig_status.emit(self._idle_status())
 
     def handle_settings_click(self):
-        """Seçenekler butonuna tıklandığında HUD menüsünü açar."""
-        btn = self.window.btn_settings
-        pos = btn.mapToGlobal(QPoint(0, 0))
-        # Butonun hemen sol/üst tarafında aç
-        self.window.show_settings_menu(QPoint(pos.x() - 100, pos.y() - 100))
+        pos = self.window.btn_settings.mapToGlobal(QPoint(0, 0))
+        self.window.show_settings_menu(QPoint(pos.x() - 100, pos.y() - 150))
 
-    def trigger_sleep_mode(self):
-        """Arayüz üzerinden manuel uyku modunu kapatıp açar (Toggle)."""
-        if self.listener.is_paused:
-            # Uykudan uyandır
-            self.listener.resume()
-            self.sig_status.emit("Dinleniyor...")
-            self.window.btn_mic.setText("🎙️ Mikrofon açık")
-            self.window.btn_mic.setStyleSheet(
-                "QPushButton {"
-                "    background-color: #0f1917;"
-                "    border: 1px solid #133c30;"
-                "    border-radius: 8px;"
-                "    color: #00ff88;"
-                "    font-size: 11px;"
-                "    font-weight: bold;"
-                "    min-height: 34px;"
-                "    padding: 0 15px;"
-                "}"
-                "QPushButton:hover {"
-                "    background-color: #132e26;"
-                "    border: 1px solid #00ff88;"
-                "}"
-            )
-            self.tts.speak_async("Sizi dinliyorum.")
+    def toggle_sleep(self):
+        if self.sleeping:
+            self.set_sleeping(False, announce="Sizi dinliyorum.")
         else:
-            # Uykuya al
-            self.listener.pause()
-            self.sig_status.emit("Uykuda")
-            self.window.btn_mic.setText("🎙️ Mikrofon kapalı")
-            self.window.btn_mic.setStyleSheet(
-                "QPushButton {"
-                "    background-color: #12151c;"
-                "    border: 1px solid #202633;"
-                "    border-radius: 8px;"
-                "    color: #5c6b73;"
-                "    font-size: 11px;"
-                "    font-weight: bold;"
-                "    min-height: 34px;"
-                "    padding: 0 15px;"
-                "}"
-                "QPushButton:hover {"
-                "    border: 1px solid #5c6b73;"
-                "}"
-            )
-            self.tts.speak_async("Uyku moduna geçiliyor.")
+            self.set_sleeping(True, announce="Uyku moduna geçiyorum.")
 
     def clear_memory(self):
-        """Hafıza verilerini siler."""
         try:
             self.memory.clear_history()
-            self.sig_result.emit("Komut hafızası başarıyla temizlendi.", True)
+            self.brain.clear_history()
+            free_chat.clear_history()
+            self.sig_result.emit("Hafıza temizlendi.", True)
             self.tts.speak_async("Hafıza temizlendi.")
         except Exception as e:
             logger.error(f"Hafıza temizlenemedi: {e}")
             self.sig_result.emit("Hafıza temizlenemedi.", False)
 
+    def shutdown(self):
+        """Uygulama kapanırken kamera, mikrofon ve sesi bırakır."""
+        self.gesture_manager.stop()
+        if self.listener:
+            self.listener.stop_listening()
+        self.tts.stop()
+
 
 def main():
+    setup_logging()
     app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)  # tepsiye gizlenince kapanmasın
+
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(DATA_DIR / "jarvis.lock"))
+    if not lock.tryLock(100):
+        logger.error("JARVIS zaten çalışıyor.")
+        sys.exit(0)
+
     window = JarvisWindow()
-    
     jarvis = JarvisApp(window)
-    
-    # Startup rutinini UI'ı kilitlemeden arka planda başlat
-    threading.Thread(target=jarvis.startup_sequence, daemon=True).start()
-    
+    app.aboutToQuit.connect(jarvis.shutdown)
     window.show()
+    threading.Thread(target=jarvis.startup_sequence, name="startup", daemon=True).start()
     sys.exit(app.exec())
+
 
 if __name__ == "__main__":
     main()

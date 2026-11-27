@@ -1,8 +1,20 @@
+# Python
 venv/
+.venv/
 __pycache__/
 *.pyc
-piper/
-tests/__pycache__/
+.pytest_cache/
+
+# Yerel veri ve ayarlar
 data/memory.db
 data/logs/
+data/models/
+data/jarvis.lock
+config_local.py
 .env
+
+# Büyük ikili dosyalar
+piper/
+
+# Araçlar
+graphify-out/

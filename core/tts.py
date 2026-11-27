@@ -1,147 +1,157 @@
 """
 core/tts.py - Metin okuma (Text-to-Speech) Modülü
-Piper TTS motorunu kullanır. Piper bulunamazsa pyttsx3'e düşer.
+Piper TTS kullanır; Piper yoksa pyttsx3'e düşer.
+
+Tüm konuşmalar tek bir arka plan thread'inde sırayla çalışır.
+Bu sayede aynı anda iki ses çalmaz ve pyttsx3 (COM) tek thread'de kalır.
 """
 
 import os
-import time
+import queue
 import logging
+import tempfile
 import threading
 import subprocess
-import tempfile
-import pyttsx3
+import wave
 
 try:
     import winsound
-except ImportError:
+except ImportError:  # Windows dışı
     winsound = None
+
+from config import BASE_DIR
 
 logger = logging.getLogger(__name__)
 
-# Base path for Piper
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-PIPER_EXE = os.path.join(BASE_DIR, "piper", "piper.exe")
-VOICE_MODEL = os.path.join(BASE_DIR, "piper", "voices", "tr_TR-dfki-medium.onnx")
+PIPER_DIR = BASE_DIR / "piper"
+PIPER_EXE = PIPER_DIR / "piper.exe"
+VOICE_MODEL = PIPER_DIR / "voices" / "tr_TR-dfki-medium.onnx"
+
 
 class TTS:
-    """Piper TTS veya fallback olarak pyttsx3 ile metinleri sese dönüştürür."""
-    
+    """Sıralı, durdurulabilir metin okuma motoru."""
+
     def __init__(self):
-        self.use_piper = os.path.exists(PIPER_EXE) and os.path.exists(VOICE_MODEL)
-        self._current_process = None
-        self._stop_event = threading.Event()
+        self.use_piper = PIPER_EXE.exists() and VOICE_MODEL.exists() and winsound is not None
+        self.engine = None
+        self.current_text = ""
         self.is_speaking = False
-        
-        if self.use_piper:
-            logger.info("TTS Motoru: Piper (tr_TR-dfki-medium)")
-        else:
-            logger.warning("Piper bulunamadı! Fallback olarak pyttsx3 başlatılıyor.")
-            self._init_pyttsx3()
+        self._current_process: subprocess.Popen | None = None
+        self._stop_event = threading.Event()
+        self._queue: queue.Queue = queue.Queue()
+        threading.Thread(target=self._worker, name="tts", daemon=True).start()
+        logger.info("TTS Motoru: " + ("Piper (tr_TR-dfki-medium)" if self.use_piper else "pyttsx3 (Piper bulunamadı)"))
 
-    def _init_pyttsx3(self):
-        try:
-            self.engine = pyttsx3.init()
-            voices = self.engine.getProperty('voices')
-            tr_voice = None
-            for voice in voices:
-                if 'turkish' in voice.name.lower() or 'tr' in voice.languages:
-                    tr_voice = voice.id
-                    break
-            if tr_voice:
-                self.engine.setProperty('voice', tr_voice)
-            else:
-                logger.warning("Türkçe ses bulunamadı, varsayılan ses kullanılıyor.")
-            self.engine.setProperty('rate', 150)
-        except Exception as e:
-            logger.error(f"pyttsx3 başlatılamadı: {e}")
-            self.engine = None
-
+    # ── Genel API ────────────────────────────────────────────────────────────
     def speak(self, text: str):
-        """Metni senkron olarak okur."""
+        """Metni okur ve bitene (ya da durdurulana) kadar bekler."""
         if not text:
             return
-            
-        self._stop_event.clear()
-        self.is_speaking = True
-        
-        if self.use_piper and winsound:
-            temp_wav = ""
-            try:
-                temp_wav = os.path.join(tempfile.gettempdir(), f"piper_tts_{int(time.time() * 1000)}.wav")
-                
-                # Piper process'ini başlat
-                self._current_process = subprocess.Popen(
-                    [PIPER_EXE, "--model", VOICE_MODEL, "--output_file", temp_wav],
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-                )
-                
-                self._current_process.communicate(input=text.encode('utf-8'))
-                
-                if self._stop_event.is_set():
-                    self.is_speaking = False
-                    if os.path.exists(temp_wav):
-                        os.remove(temp_wav)
-                    return
-                    
-                if os.path.exists(temp_wav):
-                    # Çal
-                    winsound.PlaySound(temp_wav, winsound.SND_FILENAME | winsound.SND_NODEFAULT)
-            except Exception as e:
-                logger.error(f"Piper TTS hatası: {e}. pyttsx3 deneniyor...")
-                self._fallback_speak(text)
-            finally:
-                self.is_speaking = False
-                # Geçici dosyayı sil
-                if temp_wav and os.path.exists(temp_wav):
-                    try:
-                        os.remove(temp_wav)
-                    except Exception as e:
-                        logger.debug(f"Geçici wav silinemedi: {e}")
-        else:
-            self._fallback_speak(text)
-
-    def _fallback_speak(self, text: str):
-        """pyttsx3 kullanarak metni okur."""
-        if not hasattr(self, 'engine') or not self.engine:
-            logger.error("Hiçbir TTS motoru kullanılamıyor.")
-            return
-            
-        try:
-            self.engine.say(text)
-            self.engine.runAndWait()
-        except Exception as e:
-            logger.error(f"pyttsx3 okuma hatası: {e}")
+        done = threading.Event()
+        self._queue.put((text, done))
+        done.wait()
 
     def speak_async(self, text: str):
-        """Metni ayrı bir thread'de asenkron olarak okur."""
-        threading.Thread(target=self.speak, args=(text,), daemon=True).start()
+        """Metni kuyruğa ekler, beklemez."""
+        if text:
+            self._queue.put((text, None))
 
     def stop(self):
-        """Çalınan sesi veya çalışan okuma işlemini durdurur."""
+        """Çalan sesi keser ve kuyruktaki bekleyen metinleri atar."""
         self._stop_event.set()
-        self.is_speaking = False
-        
-        # Piper process'ini sonlandır
-        if self._current_process:
+        try:
+            while True:
+                _, done = self._queue.get_nowait()
+                if done:
+                    done.set()
+        except queue.Empty:
+            pass
+        proc = self._current_process
+        if proc and proc.poll() is None:
             try:
-                if self._current_process.poll() is None:
-                    self._current_process.kill()  # Hemen öldür (immediate kill)
-            except Exception as e:
-                logger.debug(f"Piper sonlandırılamadı: {e}")
-                
-        # Winsound çalmayı durdur
-        if self.use_piper and winsound:
+                proc.kill()
+            except Exception:
+                pass
+        if winsound:
             try:
                 winsound.PlaySound(None, winsound.SND_PURGE)
-            except Exception as e:
-                logger.debug(f"Winsound durdurulamadı: {e}")
-            
-        # pyttsx3 durdur
-        if hasattr(self, 'engine') and self.engine:
+            except Exception:
+                pass
+        if self.engine:
             try:
                 self.engine.stop()
             except Exception:
                 pass
+
+    # ── İç işleyiş ───────────────────────────────────────────────────────────
+    def _worker(self):
+        while True:
+            text, done = self._queue.get()
+            self._stop_event.clear()
+            self.current_text = text
+            self.is_speaking = True
+            try:
+                if self.use_piper:
+                    self._speak_piper(text)
+                else:
+                    self._speak_pyttsx3(text)
+            except Exception as e:
+                logger.error(f"TTS hatası: {e}")
+            finally:
+                self.is_speaking = False
+                self.current_text = ""
+                if done:
+                    done.set()
+
+    def _speak_piper(self, text: str):
+        fd, wav_path = tempfile.mkstemp(prefix="jarvis_tts_", suffix=".wav")
+        os.close(fd)
+        try:
+            self._current_process = subprocess.Popen(
+                [str(PIPER_EXE), "--model", str(VOICE_MODEL), "--output_file", wav_path],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            self._current_process.communicate(input=text.encode("utf-8"))
+            self._current_process = None
+            if self._stop_event.is_set() or os.path.getsize(wav_path) == 0:
+                return
+            with wave.open(wav_path, "rb") as w:
+                duration = w.getnframes() / float(w.getframerate())
+            # Asenkron çal; böylece stop() sesi gerçekten kesebilir
+            winsound.PlaySound(wav_path, winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+            self._stop_event.wait(timeout=duration + 0.2)
+            if self._stop_event.is_set():
+                winsound.PlaySound(None, winsound.SND_PURGE)
+        except Exception as e:
+            logger.error(f"Piper TTS hatası: {e}. pyttsx3 deneniyor...")
+            self._speak_pyttsx3(text)
+        finally:
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
+
+    def _init_pyttsx3(self):
+        try:
+            import pyttsx3
+            self.engine = pyttsx3.init()
+            for voice in self.engine.getProperty("voices"):
+                if "turkish" in voice.name.lower() or "tr" in str(voice.languages).lower():
+                    self.engine.setProperty("voice", voice.id)
+                    break
+            else:
+                logger.warning("Türkçe ses bulunamadı, varsayılan ses kullanılıyor.")
+            self.engine.setProperty("rate", 165)
+        except Exception as e:
+            logger.error(f"pyttsx3 başlatılamadı: {e}")
+            self.engine = False  # tekrar denememek için
+
+    def _speak_pyttsx3(self, text: str):
+        if self.engine is None:
+            self._init_pyttsx3()
+        if not self.engine:
+            logger.error("Hiçbir TTS motoru kullanılamıyor.")
+            return
+        self.engine.say(text)
+        self.engine.runAndWait()

@@ -1,318 +1,270 @@
 """
 core/listener.py - JARVIS Ses Dinleyici Modülü
-faster-whisper + sounddevice ile mikrofondan Türkçe sesli komut tanıma.
-Sessizlik tespiti, uyku modu ve sürekli dinleme desteği.
+faster-whisper + sounddevice ile mikrofondan Türkçe komut tanıma.
+
+Performans notları:
+- Mikrofon akışı bir kez açılır ve açık kalır (her komutta yeniden açılmaz).
+- Konuşma algılanmazsa gürültü azaltma ve Whisper hiç çalışmaz.
+- Konuşmadan önceki sessizlik atılır; Whisper yalnız gerekli kısmı işler.
 """
 
+import re
+import time
 import logging
 import threading
-import time
-import re
+from collections import deque
+
 import numpy as np
-import sounddevice as sd
-import sys
-import os
-import io
-import tempfile
-import wave
 
-import noisereduce as nr
-from scipy.signal import butter, sosfilt
-from faster_whisper import WhisperModel
-
-# Proje kök dizinini path'e ekle
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from config import WHISPER_MODEL, WHISPER_LANGUAGE
+from config import (WHISPER_MODEL, WHISPER_LANGUAGE, WHISPER_DEVICE, WHISPER_BEAM_SIZE,
+                    NOISE_REDUCTION, SILENCE_THRESHOLD, MIC_DEVICE)
 
 logger = logging.getLogger(__name__)
 
-# ── Ses Ayarları ─────────────────────────────────────────────────────────────
-SAMPLE_RATE = 16000          # Whisper 16kHz bekler
-CHANNELS = 1                 # Mono
-CHUNK_DURATION = 5           # Her chunk 5 saniye
-SILENCE_THRESHOLD = 0.003     # AMD mic array düşük seviyeli — 0.003 eşiği konuşmayı yakalar
-MAX_RECORD_SECONDS = 10      # Maksimum kayıt süresi (ses varsa)
-MIN_AUDIO_LENGTH = 0.5       # Minimum ses uzunluğu (saniye)
+SAMPLE_RATE = 16000          # Whisper 16 kHz bekler
+CHANNELS = 1
+SLICE_SECONDS = 0.1          # Her okuma 100 ms
+WAIT_FOR_SPEECH_SECONDS = 5  # Konuşma yoksa bu sürede bir döngü başa döner
+MAX_RECORD_SECONDS = 12      # Tek komut için üst sınır
+END_SILENCE_SECONDS = 1.0    # Konuşmadan sonra bu kadar sessizlik = komut bitti
+PRE_ROLL_SLICES = 3          # Konuşma başlamadan önceki 300 ms de alınır
+MIN_AUDIO_LENGTH = 0.5
+
+STOP_WORDS = ["dur", "yeter", "sus", "stop", "enough", "quiet"]
+_STOP_RE = re.compile(r"\b(" + "|".join(STOP_WORDS) + r")\b")
+
+INITIAL_PROMPT = ("Bu bir Türkçe sesli komut uygulamasıdır. Kullanıcı JARVIS'e komut verir: "
+                  "Spotify aç, sesi kıs, GitHub'a yükle, kamerayı aç.")
+
+
+def is_stop_command(text: str) -> bool:
+    """Kısa durdurma komutu mu? (ör. 'dur', 'yeter jarvis')"""
+    t = text.lower().strip().strip(".,?!;:")
+    return len(t.split()) <= 3 and bool(_STOP_RE.search(t))
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.lower())
+
+
+def is_echo(heard: str, spoken: str, threshold: float = 0.6) -> bool:
+    """
+    Mikrofonun JARVIS'in kendi sesini duyup duymadığını tahmin eder.
+    Duyulan kelimelerin büyük kısmı o an okunan metinde geçiyorsa yankıdır.
+    """
+    heard_w, spoken_w = _words(heard), set(_words(spoken))
+    if not heard_w or not spoken_w:
+        return False
+    hits = sum(1 for w in heard_w if w in spoken_w)
+    return hits / len(heard_w) >= threshold
 
 
 class Listener:
-    """
-    Mikrofondan ses dinleyip faster-whisper ile Türkçe metin tanıma yapan modül.
+    """Mikrofondan sürekli dinleyip Whisper ile metne çeviren modül."""
 
-    Özellikler:
-        - 3 saniyelik chunk'lar halinde dinleme
-        - Sessizlik tespiti (threshold altı = işleme almaz)
-        - Uyku modu (pause/resume)
-        - Sürekli dinleme döngüsü (start_listening)
-    """
+    def __init__(self, device: str = WHISPER_DEVICE, model_name: str = WHISPER_MODEL):
+        from faster_whisper import WhisperModel
 
-    def __init__(self, device: str = "cuda"):
-        """
-        Listener başlatıcı.
-
-        Args:
-            device: Whisper çalışma cihazı ("cuda" veya "cpu").
-        """
-        self.device = device
         self.sample_rate = SAMPLE_RATE
         self.channels = CHANNELS
-        self.chunk_duration = CHUNK_DURATION
         self.silence_threshold = SILENCE_THRESHOLD
-
         self._paused = False
         self._stop_event = threading.Event()
         self._listen_thread: threading.Thread | None = None
+        self._stream = None
 
-        # Whisper modelini yükle — Türkçe için medium (CTranslate2 formatı)
-        logger.info(f"Whisper model yükleniyor: medium (device={device})")
-        self.model = WhisperModel(
-            "medium",
-            device="cpu",
-            compute_type="int8",
-        )
-        logger.info("Whisper model hazır (device=cpu).")
+        self.device, compute_type = self._pick_device(device)
+        logger.info(f"Whisper yükleniyor: {model_name} ({self.device}, {compute_type})")
+        try:
+            self.model = WhisperModel(model_name, device=self.device, compute_type=compute_type)
+        except Exception as e:
+            if self.device == "cpu":
+                raise
+            logger.warning(f"GPU ile yüklenemedi ({e}), CPU'ya geçiliyor.")
+            self.device = "cpu"
+            self.model = WhisperModel(model_name, device="cpu", compute_type="int8")
+        self.model_name = model_name
+        logger.info("Whisper hazır.")
 
     @staticmethod
+    def _pick_device(device: str) -> tuple[str, str]:
+        if device == "cpu":
+            return "cpu", "int8"
+        try:
+            import ctranslate2
+            if ctranslate2.get_cuda_device_count() > 0:
+                return "cuda", "float16"
+        except Exception:
+            pass
+        if device == "cuda":
+            logger.warning("CUDA bulunamadı, CPU kullanılacak.")
+        return "cpu", "int8"
+
+    # ── Ses işleme ───────────────────────────────────────────────────────────
+    @staticmethod
     def _highpass_filter(audio: np.ndarray, sr: int, cutoff: float = 80.0) -> np.ndarray:
-        """80 Hz altını kesen yüksek-geçiren (high-pass) Butterworth filtresi."""
+        from scipy.signal import butter, sosfilt
         sos = butter(5, cutoff, btype="high", fs=sr, output="sos")
         return sosfilt(sos, audio).astype(np.float32)
 
-    def _is_silent(self, audio_data: np.ndarray) -> bool:
-        """Ses verisinin sessizlik eşiğinin altında olup olmadığını kontrol eder."""
-        rms = np.sqrt(np.mean(audio_data ** 2))
-        return rms < self.silence_threshold
+    @staticmethod
+    def _rms(audio: np.ndarray) -> float:
+        return float(np.sqrt(np.mean(audio ** 2))) if audio.size else 0.0
 
-    def _record_chunk(self, duration: float = None) -> np.ndarray:
-        """
-        Mikrofondan dinamik olarak ses kaydeder.
-        Eğer konuşma başlarsa, konuşma bitene (1.5 sn sessizlik olana) veya 
-        maksimum süreye (örn. 10 sn) ulaşana kadar kaydı uzatır.
-        """
-        if duration is None:
-            duration = self.chunk_duration
+    def _is_silent(self, audio: np.ndarray) -> bool:
+        return self._rms(audio) < self.silence_threshold
 
-        sample_rate = self.sample_rate
-        chunk_size = int(0.1 * sample_rate)  # 100ms slices
-        
-        audio_buffer = []
-        speech_detected = False
-        silence_seconds = 0.0
-        total_seconds = 0.0
-        
-        logger.debug("Dinamik kayıt başlıyor...")
-        
-        # Start input stream
-        with sd.InputStream(samplerate=sample_rate, channels=self.channels, dtype="float32", blocksize=1024) as stream:
-            while total_seconds < MAX_RECORD_SECONDS:
-                # Read 100ms chunk
-                data, overflowed = stream.read(chunk_size)
-                flat_data = data.flatten()
-                audio_buffer.append(flat_data)
-                
-                total_seconds += 0.1
-                
-                # Check silence/speech in this slice
-                is_silent_slice = np.sqrt(np.mean(flat_data ** 2)) < self.silence_threshold
-                
-                if not speech_detected:
-                    if not is_silent_slice:
-                        speech_detected = True
-                        logger.debug("Konuşma algılandı, kayıt uzatılıyor...")
-                    elif total_seconds >= duration:
-                        # If no speech detected after chunk_duration (5s), stop and return
-                        break
+    def _open_stream(self):
+        if self._stream is None:
+            import sounddevice as sd
+            self._stream = sd.InputStream(samplerate=self.sample_rate, channels=self.channels,
+                                          dtype="float32", blocksize=1024, device=MIC_DEVICE)
+            self._stream.start()
+
+    def _close_stream(self):
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            except Exception:
+                pass
+            self._stream = None
+
+    def _record_chunk(self) -> np.ndarray:
+        """
+        Konuşma başlayana kadar bekler (en fazla WAIT_FOR_SPEECH_SECONDS),
+        sonra konuşma bitene kadar kaydeder. Konuşma yoksa boş dizi döner.
+        """
+        self._open_stream()
+        slice_size = int(SLICE_SECONDS * self.sample_rate)
+        pre_roll: deque = deque(maxlen=PRE_ROLL_SLICES)
+        buffer: list[np.ndarray] = []
+        speech = False
+        silence = waited = recorded = 0.0
+
+        while not self._stop_event.is_set() and not self._paused:
+            data, _ = self._stream.read(slice_size)
+            chunk = data.reshape(-1)
+            loud = self._rms(chunk) >= self.silence_threshold
+
+            if not speech:
+                waited += SLICE_SECONDS
+                if loud:
+                    speech = True
+                    buffer.extend(pre_roll)
+                    buffer.append(chunk)
+                elif waited >= WAIT_FOR_SPEECH_SECONDS:
+                    break
                 else:
-                    if is_silent_slice:
-                        silence_seconds += 0.1
-                    else:
-                        silence_seconds = 0.0
-                        
-                    # Stop if 1.5 seconds of continuous silence after speech detected
-                    if silence_seconds >= 1.5:
-                        logger.debug("1.5 saniye sessizlik algılandı, kayıt sonlandırılıyor.")
-                        break
-                        
-        if not audio_buffer:
-            return np.array([], dtype="float32")
+                    pre_roll.append(chunk)
+                continue
 
-        audio_np = np.concatenate(audio_buffer)
+            buffer.append(chunk)
+            recorded += SLICE_SECONDS
+            silence = 0.0 if loud else silence + SLICE_SECONDS
+            if silence >= END_SILENCE_SECONDS or recorded >= MAX_RECORD_SECONDS:
+                break
 
-        # ── Gürültü azaltma (noisereduce) ────────────────────────────────────
-        audio_np = nr.reduce_noise(
-            y=audio_np, sr=sample_rate, stationary=False, prop_decrease=0.75
-        )
+        if not speech or not buffer:
+            return np.array([], dtype=np.float32)
 
-        # ── Yüksek-geçiren filtre — 80 Hz altı düşük frekans gürültüsünü keser
-        audio_np = self._highpass_filter(audio_np, sr=sample_rate, cutoff=80.0)
+        audio = np.concatenate(buffer)
+        if NOISE_REDUCTION:
+            try:
+                import noisereduce as nr
+                audio = nr.reduce_noise(y=audio, sr=self.sample_rate, stationary=False, prop_decrease=0.75)
+            except Exception as e:
+                logger.debug(f"Gürültü azaltma atlandı: {e}")
+        return self._highpass_filter(audio, sr=self.sample_rate)
 
-        return audio_np
-
-    def _transcribe(self, audio_data: np.ndarray) -> str:
-        """
-        Ses verisini Whisper ile metne çevirir.
-
-        Args:
-            audio_data: float32 numpy array (16kHz, mono).
-
-        Returns:
-            Tanınan metin (boş string olabilir).
-        """
+    def _transcribe(self, audio: np.ndarray) -> str:
         try:
-            segments, info = self.model.transcribe(
-                audio_data,
-                language="tr",
+            segments, _ = self.model.transcribe(
+                audio,
+                language=WHISPER_LANGUAGE,
                 task="transcribe",
-                initial_prompt=(
-                    "Bu bir Türkçe sesli komut uygulamasıdır. "
-                    "Kullanıcı Türkçe komutlar vermektedir. "
-                    "Uygulama adları, Git komutları ve dosya isimleri içerebilir."
-                ),
+                initial_prompt=INITIAL_PROMPT,
                 vad_filter=True,
-                vad_parameters=dict(
-                    min_silence_duration_ms=1500,
-                    speech_pad_ms=400,
-                ),
-                beam_size=5,
-                best_of=5,
+                vad_parameters=dict(min_silence_duration_ms=700, speech_pad_ms=300),
+                beam_size=WHISPER_BEAM_SIZE,
                 temperature=0.0,
+                condition_on_previous_text=False,
             )
-
-            text = " ".join(segment.text.strip() for segment in segments).strip()
-
+            text = " ".join(s.text.strip() for s in segments).strip()
             if text:
                 logger.info(f"Tanınan metin: '{text}'")
-
             return text
-
         except Exception as e:
             logger.error(f"Transcribe hatası: {e}")
             return ""
 
+    # ── Genel API ────────────────────────────────────────────────────────────
     def listen(self) -> str:
-        """
-        Mikrofonu bir kez dinler ve tanınan metni döndürür.
-
-        Süreç:
-        1. 3 saniyelik chunk kaydeder
-        2. Sessizlik kontrolü yapar
-        3. Ses varsa Whisper'a gönderir
-        4. Tanınan metni döndürür
-
-        Returns:
-            Tanınan Türkçe metin veya boş string.
-        """
+        """Bir komut dinler ve metni döndürür (konuşma yoksa boş)."""
         if self._paused:
-            logger.debug("Listener duraklatılmış, dinleme atlanıyor.")
             return ""
-
-        # Ses kaydı
         audio = self._record_chunk()
-
-        # Sessizlik kontrolü
-        if self._is_silent(audio):
-            logger.debug("Sessizlik tespit edildi, işleme alınmıyor.")
+        if audio.size < MIN_AUDIO_LENGTH * self.sample_rate or self._is_silent(audio):
             return ""
-
-        # Minimum uzunluk kontrolü
-        audio_length = len(audio) / self.sample_rate
-        if audio_length < MIN_AUDIO_LENGTH:
-            logger.debug(f"Ses çok kısa: {audio_length:.2f}s")
-            return ""
-
-        # Whisper ile metin tanıma
         return self._transcribe(audio)
 
-    def start_listening(self, callback: callable, tts=None):
+    def start_listening(self, callback, on_stop_word=None):
         """
-        Sürekli dinleme döngüsü başlatır. Her başarılı tanımada callback(text) çağırır.
-        Eğer tts referansı verilmişse, konuşma sırasında yeni ses algılandığında
-        konuşmayı kesip yeni komutu işler (interrupt desteği).
+        Sürekli dinleme döngüsünü başlatır.
 
         Args:
-            callback: Tanınan metin ile çağrılacak fonksiyon → callback(text: str)
-            tts: TTS referansı (interrupt desteği için opsiyonel).
+            callback: Tanınan her metin için callback(text). Hızlı dönmeli (kuyruğa atmalı).
+            on_stop_word: 'dur', 'yeter' gibi kısa durdurma komutunda çağrılır.
         """
-        self._tts_ref = tts
         self._stop_event.clear()
-        logger.info("Sürekli dinleme başlatılıyor...")
 
         def _loop():
             while not self._stop_event.is_set():
                 if self._paused:
-                    time.sleep(0.5)
+                    self._close_stream()  # mikrofonu gerçekten bırak
+                    time.sleep(0.3)
                     continue
-
                 try:
                     text = self.listen()
-                    if text:
-                        # ── 3) Durdurma Kelimeleri Kontrolü ──────────────────────────
-                        lower_text = text.lower().strip().strip(".,?!;:")
-                        stop_words = ["dur", "yeter", "yeterli", "stop", "enough", "quiet"]
-                        has_stop_word = any(re.search(rf"\b{w}\b", lower_text) for w in stop_words)
-                        
-                        if has_stop_word:
-                            logger.info(f"Durdurma komutu algılandı: '{text}'. Konuşma sonlandırılıyor.")
-                            if self._tts_ref:
-                                self._tts_ref.stop()
-                            continue  # Komut işlemeyi atla (skip command processing)
-
-                        # Interrupt: konuşma sırasında yeni ses algılandıysa konuşmayı kes
-                        if self._tts_ref and self._tts_ref.is_speaking:
-                            logger.info(f"Konuşma kesiliyor, yeni komut algılandı: '{text}'")
-                            self._tts_ref.stop()
-
-                        try:
-                            callback(text)
-                        except Exception as e:
-                            logger.error(f"Callback hatası: {e}")
+                    if not text:
+                        continue
+                    if on_stop_word and is_stop_command(text):
+                        logger.info(f"Durdurma komutu: '{text}'")
+                        on_stop_word()
+                        continue
+                    callback(text)
                 except Exception as e:
-                    logger.error(f"Dinleme döngüsü hatası (otomatik yeniden denenecek): {e}")
+                    logger.error(f"Dinleme döngüsü hatası (yeniden denenecek): {e}")
+                    self._close_stream()
                     time.sleep(1.0)
-
+            self._close_stream()
             logger.info("Dinleme döngüsü durduruldu.")
 
-        self._listen_thread = threading.Thread(target=_loop, daemon=True)
+        self._listen_thread = threading.Thread(target=_loop, name="listener", daemon=True)
         self._listen_thread.start()
-        logger.info("Dinleme thread'i başlatıldı.")
 
     def stop_listening(self):
-        """Sürekli dinleme döngüsünü durdurur."""
         self._stop_event.set()
         if self._listen_thread and self._listen_thread.is_alive():
-            self._listen_thread.join(timeout=5)
+            self._listen_thread.join(timeout=3)
         self._listen_thread = None
-        logger.info("Dinleme durduruldu.")
 
     def pause(self):
-        """Dinlemeyi duraklatır (uyku modu)."""
+        """Mikrofonu kapatır (dinleme durur)."""
         self._paused = True
-        logger.info("Listener duraklatıldı (uyku modu).")
 
     def resume(self):
-        """Dinlemeyi devam ettirir (uyku modundan çık)."""
         self._paused = False
-        logger.info("Listener devam ettiriliyor.")
 
     @property
     def is_paused(self) -> bool:
-        """Listener'ın duraklatılmış olup olmadığını döndürür."""
         return self._paused
 
     @property
     def is_listening(self) -> bool:
-        """Sürekli dinleme döngüsünün aktif olup olmadığını döndürür."""
         return self._listen_thread is not None and self._listen_thread.is_alive()
 
     def get_status(self) -> dict:
-        """Listener durumunu döndürür."""
-        return {
-            "model": WHISPER_MODEL,
-            "language": WHISPER_LANGUAGE,
-            "device": self.device,
-            "sample_rate": self.sample_rate,
-            "chunk_duration": self.chunk_duration,
-            "silence_threshold": self.silence_threshold,
-            "paused": self._paused,
-            "listening": self.is_listening,
-        }
+        return {"model": self.model_name, "language": WHISPER_LANGUAGE, "device": self.device,
+                "sample_rate": self.sample_rate, "silence_threshold": self.silence_threshold,
+                "paused": self._paused, "listening": self.is_listening}
