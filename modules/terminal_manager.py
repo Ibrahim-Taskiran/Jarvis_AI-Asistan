@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 class TerminalManager:
-    """Sistem komutları, sanal ortam ve pip işlemleri."""
+    """Kullanıcının onayladığı sistem komutlarını çalıştırır."""
 
     def run_command(self, cmd: str, cwd: str | None = None, timeout: int = TERMINAL_TIMEOUT_SECONDS) -> dict:
         if not cmd or not cmd.strip():
@@ -36,18 +36,3 @@ class TerminalManager:
         except Exception as e:
             logger.error(f"Komut çalıştırma hatası: {e}")
             return {"success": False, "message": f"Komut çalıştırılamadı: {e}"}
-
-    def update_pip(self) -> dict:
-        res = self.run_command("python -m pip install --upgrade pip", timeout=300)
-        return {"success": res["success"],
-                "message": "Pip güncellendi." if res["success"] else "Pip güncellenemedi."}
-
-    def create_venv(self, name: str = "venv", cwd: str | None = None) -> dict:
-        res = self.run_command(f'python -m venv "{name}"', cwd=cwd, timeout=300)
-        return {"success": res["success"],
-                "message": f"'{name}' sanal ortamı oluşturuldu." if res["success"] else "Sanal ortam oluşturulamadı."}
-
-    def create_requirements(self, cwd: str | None = None) -> dict:
-        res = self.run_command("pip freeze > requirements.txt", cwd=cwd)
-        return {"success": res["success"],
-                "message": "requirements.txt oluşturuldu." if res["success"] else "requirements.txt oluşturulamadı."}
