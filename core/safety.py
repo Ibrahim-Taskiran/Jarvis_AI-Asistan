@@ -16,17 +16,23 @@ logger = logging.getLogger(__name__)
 DANGEROUS_ACTIONS = {"shutdown", "restart", "delete_file", "organize_files",
                      "git_force_push", "force_push", "run_terminal"}
 
-_YES = re.compile(r"\b(evet|onaylıyorum|onayla|eminim|tamam|yap|olur|yes)\b")
+_YES_WORDS = {"evet", "onaylıyorum", "onayla", "eminim", "tamam", "yap", "olur", "yes"}
+_FILLERS = {"jarvis", "lütfen", "hadi", "tabii"}
 _NO = re.compile(r"\b(hayır|hayir|iptal|vazgeç|vazgec|yapma|dur|no)\b")
 
 
+def _lower(text: str) -> str:
+    return text.replace("İ", "i").lower()  # "İ".lower() iki karakter üretir, "İptal" eşleşmez
+
+
 def is_yes(text: str) -> bool:
-    t = text.lower()
-    return bool(_YES.search(t)) and not _NO.search(t)
+    """Yalnız cümlenin tamamı onaysa True; "tamam spotify aç" yeni bir komuttur."""
+    words = set(re.findall(r"\w+", _lower(text))) - _FILLERS
+    return bool(words) and words <= _YES_WORDS
 
 
 def is_no(text: str) -> bool:
-    return bool(_NO.search(text.lower()))
+    return bool(_NO.search(_lower(text)))
 
 
 @dataclass
@@ -54,7 +60,11 @@ class SafetyGuard:
         """İşlemi onay kuyruğuna alır, kullanıcıya sorulacak metni döndürür."""
         self.pending = PendingAction(action, params, raw_text, time.time() + self.timeout)
         logger.info(f"Onay bekleniyor: {action}")
-        return "Bu işlemi yapmak istediğinden emin misin? Evet ya da hayır de."
+        question = "Bu işlemi yapmak istediğinden emin misin? Evet ya da hayır de."
+        if action == "run_terminal":
+            # Tek satır: Piper çok satırlı metnin yalnız son satırını okur
+            question = f"Şu komut çalıştırılacak: «{params.get('command', '')}» {question}"
+        return question
 
     def resolve(self, text: str) -> tuple[str, PendingAction | None]:
         """

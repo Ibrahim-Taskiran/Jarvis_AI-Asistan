@@ -13,6 +13,7 @@ import queue
 import logging
 import threading
 import subprocess
+from collections import deque
 from logging.handlers import TimedRotatingFileHandler
 
 from PyQt6.QtWidgets import QApplication
@@ -25,7 +26,7 @@ from core.brain import Brain, BrainError
 from core.context import ContextManager
 from core.intents import quick_match
 from core.memory import MemoryManager
-from core.safety import SafetyGuard, is_no
+from core.safety import SafetyGuard, is_no, is_yes
 from core.tts import TTS
 from modules import free_chat
 from modules.app_manager import AppManager
@@ -257,7 +258,7 @@ class JarvisApp(QObject):
             result = self.execute_action(pending.action, pending.params)
             self._finish(pending.raw_text, pending.action, pending.params, result, "onay", start)
             return
-        if state == "cancelled" and (is_no(text) or len(text.split()) <= 2):
+        if state == "cancelled" and is_no(text):
             self._report({"success": True, "message": "İşlem iptal edildi."})
             return
 
@@ -285,7 +286,12 @@ class JarvisApp(QObject):
         elif self.safety.requires_confirm(action):
             self.sig_status.emit("Onay Bekleniyor...")
             question = self.safety.request(action, params, text)
+            # Soru sorulmadan önce söylenip kuyrukta bekleyen "evet" onay sayılmaz
+            with self._queue.mutex:
+                self._queue.queue = deque(i for i in self._queue.queue if not is_yes(i[0]))
             self._report({"success": True, "message": question})
+            # Süre soru okunduktan sonra başlar; uzun komut okunurken onay süresi dolmasın
+            self.safety.pending.expires_at = time.time() + CONFIRM_TIMEOUT_SECONDS
             return
         else:
             result = self.execute_action(action, params, ctx)

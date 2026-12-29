@@ -23,7 +23,7 @@
 - **Sık komutlar için hızlı yol.** "Sesi kıs", "kamerayı aç", "Spotify aç" gibi komutlar kurallarla milisaniyede tanınır. Dil modeli yalnız gerektiğinde çalışır.
 - **İki modelli yönlendirme.** Küçük model (Llama 3.2 3B) komutu JSON aksiyona çevirir. Büyük model (Mistral 7B) sohbet, özet ve prompt üretir.
 - **Sözünü kes.** "Dur" / "yeter" de, `Esc`'ye bas ya da JARVIS konuşurken yeni komut ver. Kendi sesini duyup komut sanmaz (yankı filtresi).
-- **Güvenli onay.** Kapatma, yeniden başlatma, terminal komutu ve masaüstü düzenleme önce "emin misin?" diye sorar. Sesle ya da yazıyla "evet" / "hayır" de.
+- **Güvenli onay.** Kapatma, yeniden başlatma, terminal komutu ve masaüstü düzenleme önce "emin misin?" diye sorar. Sesle ya da yazıyla "evet" / "hayır" de. Terminal komutu, sen cevap vermeden önce tam haliyle gösterilir ve okunur; başka bir cümle bekleyen işlemi düşürür ve yeni komut olarak çalışır.
 - **Uyku modu.** 10 dakika komut gelmezse (ayarlanabilir) yalnız "Jarvis" kelimesine tepki verir.
 - **Jest kontrolü.** Kamerayla el hareketleri: oynat/duraklat, ses, kaydırma, masaüstünü göster.
 - **Modüller:** uygulama aç/kapat (config + Başlat Menüsü'nden otomatik bulma), sistem sesi ve medya tuşları, Git (status / pull / fetch / otomatik commit mesajlı push), web ve YouTube araması, dosya aç/oluştur/bul, PDF/Word/metin özeti, masaüstü düzenleme, README ve yapay zekâ promptu üretme, günlük özet, terminal komutu.

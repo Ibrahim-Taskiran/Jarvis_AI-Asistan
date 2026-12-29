@@ -23,7 +23,7 @@
 - **Fast path for common commands.** "Sesi kıs", "kamerayı aç", "Spotify aç" are matched by rules in milliseconds; the LLM is only used when needed.
 - **Two-model routing.** Llama 3.2 3B turns commands into JSON actions; Mistral 7B handles chat, summaries and prompt generation.
 - **Interrupt and stop.** Say "dur" / "yeter", press `Esc`, or just start a new command while JARVIS is talking. Its own voice is filtered out (echo detection).
-- **Safe confirmations.** Shutdown, restart and terminal commands ask "emin misin?" first. Answer "evet" / "hayır" by voice or text.
+- **Safe confirmations.** Shutdown, restart and terminal commands ask "emin misin?" first. Answer "evet" / "hayır" by voice or text. Terminal commands are shown and read out in full before you answer; any other sentence drops the pending action and runs as a new command.
 - **Sleep mode.** After 10 idle minutes (configurable) JARVIS only reacts to the wake word "Jarvis".
 - **Gesture control.** Webcam hand gestures for play/pause, volume, scroll and show-desktop.
 - **Modules:** apps (config + Start Menu auto-discovery), system volume and media keys, Git (status / pull / fetch / push with auto commit message), web and YouTube search, file open/create/find, PDF/Word/text summaries, desktop organizer, project README and AI prompt generator, daily summary, terminal commands.
