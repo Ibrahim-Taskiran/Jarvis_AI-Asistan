@@ -267,4 +267,4 @@ Birim testleri Ollama'yı, sesi ve kamerayı taklit eder. Donanım kontrolleri (
 
 ## Lisans
 
-MIT
+[MIT](LICENSE)
