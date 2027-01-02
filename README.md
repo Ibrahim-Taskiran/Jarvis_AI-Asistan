@@ -267,4 +267,4 @@ Unit tests mock Ollama, audio and the camera. Hardware checks live in `tests/man
 
 ## License
 
-MIT
+[MIT](LICENSE)
